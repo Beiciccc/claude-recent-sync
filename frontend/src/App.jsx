@@ -1,3 +1,5 @@
+import HistoryView from "./HistoryView";
+import { accountName, formatDate, formatRelative, shortId } from "./format.js";
 import Comparison from "./Comparison";
 import {
   Activity,
@@ -14,7 +16,6 @@ import {
   Download,
   Eye,
   EyeOff,
-  ExternalLink,
   FileCheck2,
   Folder,
   History,
@@ -51,7 +52,7 @@ const viewIntro = {
   history: ["运行记录", "同步、导出、导入与恢复的执行结果，以及每次写入前自动保存的备份。"],
   settings: ["设置", "本机自动化偏好与界面外观。"],
 };
-const historyLabels = { restore: "恢复备份", export: "导出账号", import: "打开迁移包" };
+const historyLabels = { check: "完整检查", cleanup: "移除副本", restore: "恢复备份", export: "导出账号", import: "打开迁移包" };
 const themeChoices = [
   ["light", "浅色", Sun],
   ["system", "跟随系统", Monitor],
@@ -172,49 +173,12 @@ async function apiRequest(path, { method = "GET", body, token } = {}) {
   return payload;
 }
 
-function shortId(value) {
-  if (!value) return "未识别";
-  if (value.length <= 12) return value;
-  return `${value.slice(0, 8)}…`;
-}
-
-function accountName(data, accounts = []) {
-  if (!data) return "未选择";
-  const key = data.accountKey || data.key;
-  const id = data.accountId || data.account_id;
-  const deployment = data.deployment || (data.session_dir?.includes("/Claude-3p/") ? "Claude-3p"
-    : data.session_dir?.includes("/Claude/") ? "Claude" : null);
-  const matches = key ? accounts.filter((row) => row.key === key)
-    : accounts.filter((row) => !row.isPackage && row.accountId === id && (!deployment || row.deployment === deployment));
-  const row = matches.length === 1 ? matches[0] : null;
-  return row?.email || data.email || row?.displayName || data.displayName || "未绑定邮箱";
-}
-
-function formatDate(value, includeTime = true) {
-  if (!value) return "—";
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return "—";
-  return new Intl.DateTimeFormat("zh-CN", {
-    month: "2-digit",
-    day: "2-digit",
-    ...(includeTime ? { hour: "2-digit", minute: "2-digit", hour12: false } : {}),
-  }).format(date);
-}
-
-function formatRelative(value) {
-  if (!value) return "暂无记录";
-  const delta = Date.now() - new Date(value).getTime();
-  if (delta < 60_000) return "刚刚";
-  if (delta < 3_600_000) return `${Math.max(1, Math.floor(delta / 60_000))} 分钟前`;
-  if (delta < 86_400_000) return `${Math.floor(delta / 3_600_000)} 小时前`;
-  return formatDate(value);
-}
-
 function eventTitle(event) {
   return historyLabels[event.operation] || (event.automatic ? "自动同步" : "账号同步");
 }
 
 function eventDestination(event, accounts) {
+  if (event.operation === "cleanup") return "移除本机副本";
   if (event.operation === "export") return "加密迁移包";
   if (event.operation === "import") return "已载入";
   return accountName(event.target, accounts);
@@ -465,82 +429,6 @@ function SyncProgressDialog({ job, onClose }) {
   );
 }
 
-function HistoryView({ data, accounts, onReveal, onRestore, busy }) {
-  if (!data) {
-    return <div className="loading-block"><LoaderCircle className="spin" size={18} />读取运行记录</div>;
-  }
-  return (
-    <div className="history-layout">
-      <section className="card history-section">
-        <div className="section-heading">
-          <div>
-            <span className="eyebrow">运行日志</span>
-            <h2>最近任务</h2>
-          </div>
-          <span className="section-count">{data.events.length}</span>
-        </div>
-        <div className="history-list">
-          {data.events.length === 0 && <div className="empty-row">尚无运行记录</div>}
-          {data.events.map((event) => (
-            <div className="history-row" key={event.jobId || event.id}>
-              <span className={`history-status history-${event.status}`}>
-                {event.status === "failed" ? <AlertCircle size={15} /> : <CheckCircle2 size={15} />}
-              </span>
-              <div className="history-main">
-                <strong>{eventTitle(event)}</strong>
-                <span className="route-line" title={`${accountName(event.source, accounts)} → ${eventDestination(event, accounts)}`}>
-                  <span className="route-name">{accountName(event.source, accounts)}</span>
-                  <ArrowRight size={12} aria-hidden="true" />
-                  <span className="route-name">{eventDestination(event, accounts)}</span>
-                </span>
-              </div>
-              <div className="history-meta">
-                {event.counts && (
-                  <div className="history-counts">
-                    <span className="count-added">+{event.counts.added}</span>
-                    <span className="count-updated">~{event.counts.updated}</span>
-                    <span className="count-deleted">−{event.counts.deleted}</span>
-                  </div>
-                )}
-                <time>{formatDate(event.completedAt)}</time>
-              </div>
-            </div>
-          ))}
-        </div>
-      </section>
-
-      <section className="card history-section">
-        <div className="section-heading">
-          <div>
-            <span className="eyebrow">安全快照</span>
-            <h2>同步前备份</h2>
-          </div>
-          <span className="section-count">{data.backups.length}</span>
-        </div>
-        <div className="backup-list">
-          {data.backups.length === 0 && <div className="empty-row">尚无备份</div>}
-          {data.backups.map((backup) => (
-            <div className="backup-row" key={backup.id}>
-              <span className="backup-icon"><ArchiveRestore size={16} /></span>
-              <div className="backup-main">
-                <strong>{backup.backupFileCount} 个会话{backup.contextFileCount ? ` · ${backup.contextFileCount} 个上下文文件` : ""}</strong>
-                <span title={`${formatDate(backup.createdAt)} · ${accountName(backup.target, accounts)}`}>{formatDate(backup.createdAt)} · {accountName(backup.target, accounts)}</span>
-              </div>
-              <IconButton label="在 Finder 中显示" onClick={() => onReveal(backup.path)}>
-                <ExternalLink size={16} />
-              </IconButton>
-              <button type="button" className="secondary-button" disabled={busy} onClick={() => onRestore(backup)}>
-                <ArchiveRestore size={15} />
-                恢复
-              </button>
-            </div>
-          ))}
-        </div>
-      </section>
-    </div>
-  );
-}
-
 function SettingsView({ settings, onUpdate, saving, theme, onThemeChange }) {
   return (
     <div className="settings-layout">
@@ -707,8 +595,12 @@ function RestoreDialog({ backup, targetName, onCancel, onConfirm }) {
         <div className="confirm-icon"><ArchiveRestore size={22} /></div>
         <h2>恢复这份同步前备份？</h2>
         <p>{backup.backupFileCount} 个会话 · {formatDate(backup.createdAt)}</p>
-        <p>目标账号：{targetName}</p>
-        {backup.contextFileCount > 0 && <p>同时恢复 {backup.contextFileCount} 个上下文文件</p>}
+        <p>目标账号　{targetName} · {backup.target?.deployment === "Claude-3p" ? "第三方模式" : "普通模式"}</p>
+        <p>工作区　{backup.target?.profileId || backup.target?.profile_id}</p>
+        {backup.backupFileCount === 0 && <p className="form-error">这是一份空列表备份，恢复后此工作区的会话入口将清空。</p>}
+        <p>恢复会替换目标列表。工具会先备份当前状态，供你撤销本次恢复。</p>
+        {backup.integrity === "legacy" && <p>这是旧版备份，未保存逐文件校验值。</p>}
+        {backup.contextFileCount > 0 && <p>还会恢复 {backup.contextFileCount} 个共享文件，影响本机使用它们的其他账号。</p>}
         <div className="confirm-actions">
           <button type="button" className="secondary-button" data-autofocus onClick={onCancel}>取消</button>
           <button type="button" className="primary-button" onClick={onConfirm}><ArchiveRestore size={16} />确认恢复</button>
@@ -721,6 +613,8 @@ function RestoreDialog({ backup, targetName, onCancel, onConfirm }) {
 export default function App() {
   const [state, setState] = useState(null);
   const [historyData, setHistoryData] = useState(null);
+  const [initialEventId, setInitialEventId] = useState(null);
+  const historyRequest = useRef(0);
   const [view, setView] = useState("sync");
   const [focusFilter, setFocusFilter] = useState(null);
   const [loading, setLoading] = useState(true);
@@ -794,10 +688,12 @@ export default function App() {
   }, [selection]);
 
   const loadHistory = useCallback(async ({ quiet = false } = {}) => {
+    const request = ++historyRequest.current;
     try {
-      setHistoryData(await apiRequest("/api/history"));
+      const history = await apiRequest("/api/history");
+      if (request === historyRequest.current) setHistoryData(history);
     } catch (requestError) {
-      if (!quiet) setError(requestError.message);
+      if (!quiet && request === historyRequest.current) setError(requestError.message);
     }
   }, []);
 
@@ -1113,7 +1009,7 @@ export default function App() {
           {recentEvents.map((event) => (
             <button type="button" className="recent-item" key={event.jobId || event.id}
               title={`${formatDate(event.completedAt)} · ${accountName(event.source, state.accounts)} → ${eventDestination(event, state.accounts)}`}
-              onClick={() => navigate("history")}>
+              onClick={() => { setInitialEventId(event.jobId || event.id); navigate("history"); }}>
               <span className={`recent-dot recent-${event.status}`} aria-hidden="true" />
               <span className="recent-title">{eventTitle(event)}</span>
               <span className="recent-time">{formatRelative(event.completedAt)}</span>
@@ -1279,6 +1175,8 @@ export default function App() {
           {view === "history" && (
             <HistoryView
               data={historyData}
+              initialEventId={initialEventId}
+              onClearInitialEvent={() => setInitialEventId(null)}
               accounts={state.accounts}
               onReveal={revealBackup}
               onRestore={setRestoreCandidate}
