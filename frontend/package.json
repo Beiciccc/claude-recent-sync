@@ -18,6 +18,6 @@
     "@axe-core/playwright": "^4.14.1",
     "@vitejs/plugin-react": "^4.3.4",
     "playwright": "^1.66.1",
-    "vite": "^6.0.7"
+    "vite": "^6.4.6"
   }
 }
