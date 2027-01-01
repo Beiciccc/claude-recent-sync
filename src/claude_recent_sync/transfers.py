@@ -10,7 +10,7 @@ from typing import Any
 
 from .accounts import AccountCatalog, account_context, context_signature, default_selections, memory_hash, project_key
 from .bundles import (
-    GLOBAL_NAMES, MAX_MANIFEST_BYTES, PathMapping, materialize_file, private_dir, regular_files,
+    GLOBAL_NAMES, MAX_MANIFEST_BYTES, PathMapping, export_version, materialize_file, private_dir, regular_files,
     validate_bundle, validate_manifest,
 )
 from .cli import ProfileRef, SyncError, doctor_profile, file_sha256, index_hashes, local_json_files, safe_load_json
@@ -203,6 +203,7 @@ class AccountTransfers:
             source_layout, workspace = self.catalog.resolve(source_key, source_profile, rows=rows)
             source = workspace.select_indexes(selected_indexes)
             selected_indexes = list(source.selected_indexes) if source.selected_indexes is not None else None
+            incoming = source.index_hashes()
             choices = source_sessions(source_layout, workspace)
         empty = {"sessions": [], "changed": False, "counts": dict.fromkeys(
             ["all", "added", "updated", "deleted", "unchanged", "branchChanged", "retained", "targetAhead"], 0)}
@@ -216,6 +217,9 @@ class AccountTransfers:
                     source_summary.update(self.identity(source_key, rows))
                     scope = account_context(source_layout, source)
                     scope.pop("projectRoots", None)
+                    if source.index_hashes() != incoming:
+                        raise SyncError("比较过程中会话已改变，请刷新比较。")
+                    source_summary["exportVersion"] = export_version(source_layout, source, indexes=incoming)
             if target_key:
                 target_layout, target = self.catalog.resolve(target_key, target_profile, rows=rows)
                 target_summary = profile_summary(target_layout, target)
@@ -256,8 +260,8 @@ class AccountTransfers:
             memory, payload = inventory.memory, inventory.payload
             has_global = any(record["path"].startswith("global/") for record in data["files"])
         else:
-            incoming = source.index_hashes()
             source_summary = profile_summary(source_layout, source)
+            source_summary["exportVersion"] = export_version(source_layout, source, indexes=incoming)
             scope = account_context(source_layout, source)
             roots = scope.pop("projectRoots", [])
             fingerprint = context_signature(source_layout, source, indexes=incoming)

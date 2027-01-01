@@ -20,8 +20,11 @@ export default function ScopeDialog({ snapshot, onClose, onApply }) {
   const newerRows = rows.filter((row) => newer.has(row.indexName));
   const projects = useMemo(() => [...new Set(rows.map((row) => row.cwd).filter(Boolean))]
     .sort((a, b) => a.localeCompare(b, "zh-CN")), [rows]);
-  const [selected, setSelected] = useState(() => selectedIndexes
-    ? new Set(selectedIndexes) : toggleScope(new Set(), rows, true));
+  const [selected, setSelected] = useState(() => {
+    const previouslySelected = selectedIndexes && new Set(selectedIndexes);
+    const candidates = previouslySelected ? rows.filter((row) => previouslySelected.has(row.indexName)) : rows;
+    return toggleScope(new Set(), candidates, true);
+  });
   const [filters, setFilters] = useState(defaults);
   const [limit, setLimit] = useState(PAGE);
   const [anchor, setAnchor] = useState(null);

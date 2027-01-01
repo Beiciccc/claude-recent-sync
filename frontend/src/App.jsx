@@ -357,7 +357,7 @@ export default function App() {
     if (dialog.mode === "export") {
       return submit("/api/packages/export", {
         source: dialog.source.accountKey, sourceProfile: dialog.source.profileId, password, includeGlobal,
-        selectedIndexes: dialog.selectedIndexes,
+        selectedIndexes: dialog.selectedIndexes, exportVersion: dialog.source.exportVersion,
       }, "export", { reportHere: false });
     }
     if (requestLock.current) return;

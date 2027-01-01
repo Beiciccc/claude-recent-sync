@@ -32,7 +32,7 @@ from .cli import (
     ClaudeLayout, SyncError, default_claude_dir, default_projects_dir, doctor_profile,
     file_stamp, safe_load_json, valid_component,
 )
-from .bundles import MAX_BYTES, check_password, export_bundle, open_bundle, private_dir
+from .bundles import MAX_BYTES, check_password, export_bundle, export_version, open_bundle, private_dir
 from .restore_preview import RestorePreviews
 from .storage import package_inventory
 from .transfers import AccountTransfers, restore_import
@@ -621,6 +621,9 @@ class AppContext:
         key = str(body.get("source") or "")
         layout, ref = self.transfers.catalog.resolve(key, body.get("sourceProfile"))
         ref = ref.select_indexes(body.get("selectedIndexes"))
+        reviewed = required_text(body, "exportVersion", "来源版本") if "exportVersion" in body else None
+        # Older clients lack a preview version. Still hold them to the state accepted here.
+        version = export_version(layout, ref, expected=reviewed)
         identity = self.transfers.identity(key)
         token = uuid.uuid4().hex
         path = private_dir(self.state_dir / "exports") / (token + ".crsync")
@@ -628,7 +631,7 @@ class AppContext:
         def run(progress):
             result = export_bundle(layout, ref, path, str(body.get("password") or ""),
                                    include_global=body.get("includeGlobal", True), progress=progress,
-                                   account_email=identity["email"])
+                                   account_email=identity["email"], expected_version=version)
             result["downloadUrl"] = "/api/packages/" + path.name
             return result
 
@@ -891,7 +894,7 @@ class AppRequestHandler(BaseHTTPRequestHandler):
         if path in {"/api/packages/export", "/api/packages/open"}:
             check_password(required_text(body, "password", "迁移口令"))
             if path == "/api/packages/export":
-                if body.keys() - {"source", "sourceProfile", "includeGlobal", "password", "selectedIndexes"}:
+                if body.keys() - {"source", "sourceProfile", "includeGlobal", "password", "selectedIndexes", "exportVersion"}:
                     raise SyncError("导出参数无效，请重新选择来源和会话范围。")
                 required_text(body, "source", "来源账号")
                 if body.get("sourceProfile") is not None:

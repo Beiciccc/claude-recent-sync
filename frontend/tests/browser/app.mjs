@@ -135,7 +135,10 @@ async function accountFlow({ page, base, btn, label, dialog, audit, scratch }) {
   assert.equal(await btn("加密并导出").isDisabled(), true);
   await label("我已保存迁移口令").check();
   await audit("export key acknowledgement");
+  const posting = page.waitForRequest((request) => request.url().endsWith("/api/packages/export"));
   await btn("加密并导出").click();
+  const submission = await posting;
+  assert.match(submission.postDataJSON().exportVersion, /^[a-f0-9]{64}$/);
   const [download] = await Promise.all([page.waitForEvent("download"),
     page.getByRole("link", { name: "下载加密迁移包" }).click()]);
   const bundle = join(scratch, "example.crsync");

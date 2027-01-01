@@ -358,15 +358,32 @@ def _bundle_inputs(layout, indexes, roots, selected, include_global):
                     yield path, "global/" + name + "/" + path.relative_to(root).as_posix()
 
 
+def export_version(layout: ClaudeLayout, ref: ProfileRef, *, indexes: dict[str, str] | None = None,
+                   expected: str | None = None) -> str:
+    """Identify exactly the local workspace, selection policy and index bytes being exported."""
+    if indexes is None:
+        indexes = ref.index_hashes()
+    # An explicit subset must stay distinct from exporting an entire workspace,
+    # even when that subset currently contains every index in the workspace.
+    scope = (layout.claude_dir.name, ref.account_id, ref.profile_id,
+             ref.selected_indexes is not None, sorted(indexes.items()))
+    version = hashlib.sha256(json.dumps(scope, separators=(",", ":")).encode()).hexdigest()
+    if expected is not None and version != expected:
+        raise SyncError("来源工作区或所选会话已改变，请刷新并重新核对后再导出。")
+    return version
+
+
 def export_bundle(layout: ClaudeLayout, ref: ProfileRef, output: Path, password: str,
                   include_global: bool = True, progress=None, account_email: str | None = None, *,
-                  selected_indexes: list[str] | None = None) -> dict[str, Any]:
+                  selected_indexes: list[str] | None = None, expected_version: str | None = None) -> dict[str, Any]:
     check_password(password)
     ref = ref.select_indexes(selected_indexes)
     if progress:
         progress("scan", "关联会话分支与记忆", "running", None)
     if output.exists() or output.is_symlink():
         raise SyncError("迁移包文件已存在，请选择新的文件名。")
+    if expected_version is not None:
+        export_version(layout, ref, expected=expected_version)
     indexes = ref.index_paths()
     signatures = {p: _signature(p) for p in indexes}
     if any(signature.size > MAX_INDEX_BYTES for signature in signatures.values()):
@@ -419,6 +436,11 @@ def export_bundle(layout: ClaudeLayout, ref: ProfileRef, output: Path, password:
                 records.append({"path": name, "size": info.size, "sha256": reader.digest.hexdigest()})
                 if progress and (number == 1 or number % 250 == 0):
                     progress("package", "打包账号上下文", "running", f"{number} / {len(inputs)}")
+            if expected_version is not None:
+                # Verify the bytes actually stored in the archive as well as the live files.
+                packed = {r["path"].removeprefix("indexes/"): r["sha256"] for r in records
+                          if r["path"].startswith("indexes/")}
+                export_version(layout, ref, indexes=packed, expected=expected_version)
             manifest = {"format": 1, "createdAt": iso_now(), "sourceHome": str(layout.projects_dir.parent.parent),
                         "accountId": ref.account_id, "profileId": ref.profile_id, "accountEmail": account_email,
                         "deployment": layout.claude_dir.name, "indexCount": len(indexes),
@@ -452,6 +474,8 @@ def export_bundle(layout: ClaudeLayout, ref: ProfileRef, output: Path, password:
         encrypt(archive, staged, password)
         if staged.stat().st_size > MAX_BYTES:
             raise SyncError("加密后的迁移包超过 32 GiB，无法导入。")
+        if expected_version is not None:
+            export_version(layout, ref, expected=expected_version)
         # Publish only a completed package, without replacing an existing export.
         try:
             os.link(staged, output)
