@@ -8,11 +8,12 @@ import os
 import shutil
 import stat
 import sys
+import tempfile
 import time
 from datetime import datetime, timezone
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
 from . import __version__
 
@@ -411,38 +412,154 @@ def compute_plan(source: ProfileRef, target: ProfileRef, delete: bool = True) ->
     )
 
 
-def create_backup(target: ProfileRef, backup_root: Path, label: str, plan: MirrorPlan) -> Path:
-    backup_dir = backup_root / f"{utc_stamp()}-{label}"
-    files_dir = backup_dir / "target-before-sync"
-    files_dir.mkdir(parents=True, exist_ok=True)
+def check_component(value: str) -> None:
+    if (not isinstance(value, str) or not value or value.startswith(".")
+            or any(char in value for char in ("/", "\\", "\0"))):
+        raise SyncError("账号、组织或备份标识无效。")
 
-    for path in local_json_files(target.session_dir):
-        shutil.copy2(path, files_dir / path.name)
 
-    manifest = {
-        "createdAt": datetime.now(timezone.utc).isoformat(),
-        "source": dataclasses.asdict(plan.source),
-        "target": dataclasses.asdict(plan.target),
-        "sourceCount": plan.source_count,
-        "targetCountBefore": plan.target_count,
-        "added": [dataclasses.asdict(item) for item in plan.added],
-        "updated": [dataclasses.asdict(item) for item in plan.updated],
-        "deleted": [dataclasses.asdict(item) for item in plan.deleted],
+def check_profile_path(layout: ClaudeLayout, ref: ProfileRef) -> None:
+    """Only write to an actual profile under the selected deployment."""
+    check_component(ref.account_id)
+    check_component(ref.profile_id)
+    root = layout.code_sessions_dir
+    if (ref.account_id in NON_ACCOUNT_DIRS or ref.session_dir != root / ref.account_id / ref.profile_id
+            or any(p.is_symlink() for p in (layout.claude_dir, root, root / ref.account_id, ref.session_dir))):
+        raise SyncError("会话目录无效，或包含符号链接。")
+
+
+def index_files(directory: Path) -> dict[str, Path]:
+    """A strict inventory for writes. An unreadable directory is not an empty one."""
+    if directory.is_symlink():
+        raise SyncError("会话目录不能是符号链接。")
+    try:
+        entries = sorted(directory.iterdir())
+    except FileNotFoundError:
+        return {}
+    files = {}
+    for path in entries:
+        if path.match(SESSION_GLOB):
+            if path.is_symlink() or not path.is_file():
+                raise SyncError("会话索引包含符号链接或非普通文件。")
+            files[path.name] = path
+    return files
+
+
+def index_hashes(directory: Path) -> dict[str, str]:
+    return {name: file_sha256(path) for name, path in index_files(directory).items()}
+
+
+def create_backup(
+    target: ProfileRef, backup_root: Path, label: str, plan: MirrorPlan, *,
+    expected_hashes: dict[str, str] | None = None,
+) -> Path:
+    check_component(label)
+    files = index_files(target.session_dir)
+    hashes = expected_hashes if expected_hashes is not None else {
+        name: file_sha256(path) for name, path in files.items()
     }
-    # Convert Path objects from asdict output.
-    def normalize(value: Any) -> Any:
-        if isinstance(value, Path):
-            return str(value)
-        if isinstance(value, dict):
-            return {key: normalize(item) for key, item in value.items()}
-        if isinstance(value, list):
-            return [normalize(item) for item in value]
-        return value
-
-    with (backup_dir / "manifest.json").open("w", encoding="utf-8") as fh:
-        json.dump(normalize(manifest), fh, indent=2, sort_keys=True)
-        fh.write("\n")
+    if files.keys() != hashes.keys() or len(files) != plan.target_count:
+        raise SyncError("目标会话已改变，请刷新后重试。")
+    backup_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    # Two mirrors can run within a second, including a delayed retry or an undo.
+    backup_dir = Path(tempfile.mkdtemp(prefix=f"{utc_stamp()}-{label}-", dir=backup_root))
+    try:
+        files_dir = backup_dir / "target-before-sync"
+        files_dir.mkdir(mode=0o700)
+        for name, path in files.items():
+            shutil.copy2(path, files_dir / name)
+        if index_hashes(files_dir) != hashes:
+            raise SyncError("备份索引校验失败，目标可能已改变。")
+        manifest = {
+            "kind": "index-mirror",
+            "createdAt": datetime.now(timezone.utc).isoformat(),
+            "source": dataclasses.asdict(plan.source),
+            "target": dataclasses.asdict(target) | {
+                "deployment": target.session_dir.parents[2].name,
+                "session_dir": str(target.session_dir.resolve()),
+            },
+            "sourceCount": plan.source_count,
+            "targetCountBefore": plan.target_count,
+            "indexHashes": hashes,
+            "added": [dataclasses.asdict(item) for item in plan.added],
+            "updated": [dataclasses.asdict(item) for item in plan.updated],
+            "deleted": [dataclasses.asdict(item) for item in plan.deleted],
+        }
+        # Publish the manifest last. A partial snapshot must never appear restorable.
+        temporary = backup_dir / ".manifest.tmp"
+        with temporary.open("x", encoding="utf-8") as fh:
+            json.dump(manifest, fh, default=str, indent=2, sort_keys=True)
+            fh.write("\n")
+        temporary.replace(backup_dir / "manifest.json")
+    except BaseException:
+        shutil.rmtree(backup_dir, ignore_errors=True)
+        raise
     return backup_dir
+
+
+def _check_index(path: Path, expected: str | None) -> None:
+    if path.is_symlink() or (expected is None and path.exists()) or (
+        expected is not None and (not path.is_file() or file_sha256(path) != expected)
+    ):
+        raise SyncError("会话索引已改变，请刷新后重试。")
+
+
+def _apply_indexes(
+    source: Path, target: Path, backup: Path, incoming: dict[str, str], before: dict[str, str],
+    after: dict[str, str], verify_target: Callable[[], None] | None,
+) -> None:
+    # Stage on the target volume so replacing one index never exposes a partial file.
+    writes = [name for name, digest in incoming.items() if before.get(name) != digest]
+    deletes = sorted(before.keys() - after.keys())
+    with tempfile.TemporaryDirectory(prefix=".recent-sync-", dir=target) as folder:
+        staged = Path(folder)
+        previous = staged / "previous"
+        previous.mkdir()
+        for name in writes:
+            shutil.copy2(source / name, staged / name)
+            _check_index(staged / name, incoming[name])
+            if name in before:
+                shutil.copy2(backup / "target-before-sync" / name, previous / name)
+                _check_index(previous / name, before[name])
+
+        if not source.is_dir() or index_hashes(source) != incoming or index_hashes(target) != before:
+            raise SyncError("来源或目标会话已改变，请刷新后重试。")
+        applied = []
+        try:
+            for name in writes + deletes:
+                path = target / name
+                _check_index(path, before.get(name))
+                if name not in after:
+                    os.replace(path, previous / name)
+                elif name not in before:
+                    # link() cannot overwrite a new session created by another process.
+                    os.link(staged / name, path)
+                else:
+                    os.replace(staged / name, path)
+                applied.append(name)
+            if not source.is_dir() or index_hashes(target) != after or index_hashes(source) != incoming:
+                raise SyncError("写入后会话索引校验失败，来源或目标已改变。")
+            if verify_target:
+                verify_target()
+        except BaseException as exc:
+            # Roll back only our writes. Never sweep the directory or overwrite
+            # an edit Claude made while the mirror was running.
+            failed = []
+            for name in reversed(applied):
+                path = target / name
+                try:
+                    _check_index(path, after.get(name))
+                    if name not in before:
+                        path.unlink()
+                    elif name not in after:
+                        os.link(previous / name, path)
+                    else:
+                        os.replace(previous / name, path)
+                except (OSError, SyncError):
+                    failed.append(name)
+            if failed:
+                raise SyncError(f"有 {len(failed)} 个会话未能安全回滚，请检查备份 {backup}") from exc
+            raise
 
 
 def mirror_sessions(
@@ -454,42 +571,40 @@ def mirror_sessions(
     delete: bool,
     allow_empty_source: bool,
     backup_root: Path | None = None,
+    expected_source: dict[str, str] | None = None,
+    expected_target: dict[str, str] | None = None,
+    verify_target: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
+    check_profile_path(layout, target)
+    check_component(source.account_id)
+    check_component(source.profile_id)
+    if source.session_dir.parent.parent.name == "claude-code-sessions":
+        check_profile_path(ClaudeLayout(source.session_dir.parents[2], layout.projects_dir), source)
+    if source.session_dir.resolve() == target.session_dir.resolve():
+        raise SyncError("来源和目标不能是同一个组织目录。")
+    incoming = index_hashes(source.session_dir)
+    before = index_hashes(target.session_dir)
+    if ((expected_source is not None and incoming != expected_source)
+            or (expected_target is not None and before != expected_target)):
+        raise SyncError("来源或目标会话已改变，请刷新后重试。")
     plan = compute_plan(source, target, delete=delete)
-
-    if plan.source_count == 0 and not allow_empty_source:
+    if not incoming and (not allow_empty_source or not source.session_dir.is_dir()):
         raise SyncError(
-            f"Refusing to mirror an empty source directory: {source.session_dir}. "
+            f"Refusing to mirror an empty or missing source directory: {source.session_dir}. "
             "Pass --allow-empty-source only if you intentionally want to clear the target."
         )
-
-    result: dict[str, Any] = plan_to_dict(plan)
-    result["dryRun"] = dry_run
-
+    result = plan_to_dict(plan) | {"dryRun": dry_run}
     if dry_run:
         return result
 
     target.session_dir.mkdir(parents=True, exist_ok=True)
-    backup_dir = create_backup(target, backup_root or layout.backup_root, f"{source.account_id[:8]}-to-{target.account_id[:8]}", plan)
-    result["backup"] = str(backup_dir)
-
-    source_files = {path.name: path for path in local_json_files(source.session_dir)}
-    target_files = {path.name: path for path in local_json_files(target.session_dir)}
-
-    if delete:
-        for name, target_path in target_files.items():
-            if name not in source_files:
-                target_path.unlink()
-
-    for name, source_path in source_files.items():
-        shutil.copy2(source_path, target.session_dir / name)
-
-    verify_plan = compute_plan(source, target, delete=True)
-    if verify_plan.changed or verify_plan.source_count != len(local_json_files(target.session_dir)):
-        raise SyncError("Verification failed: target does not match source after mirror.")
-
-    result["targetCountAfter"] = len(local_json_files(target.session_dir))
-    result["overallSame"] = True
+    backup_dir = create_backup(
+        target, backup_root or layout.backup_root, f"{source.account_id[:8]}-to-{target.account_id[:8]}",
+        plan, expected_hashes=before,
+    )
+    after = incoming if delete else before | incoming
+    _apply_indexes(source.session_dir, target.session_dir, backup_dir, incoming, before, after, verify_target)
+    result.update({"backup": str(backup_dir), "targetCountAfter": len(after), "overallSame": after == incoming})
     return result
 
 

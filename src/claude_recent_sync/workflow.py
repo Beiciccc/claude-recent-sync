@@ -15,8 +15,13 @@ from .cli import (
     MirrorPlan,
     ProfileRef,
     SyncError,
+    check_component,
+    check_profile_path,
     compute_plan,
     doctor_profile,
+    file_sha256,
+    index_files,
+    index_hashes,
     local_json_files,
     mirror_sessions,
     plan_to_dict,
@@ -457,49 +462,140 @@ class HistoryStore:
             return list(reversed(items[-limit:]))
 
 
+def backup_target(layout: ClaudeLayout, manifest: dict[str, Any]) -> tuple[ClaudeLayout, ProfileRef]:
+    """Match a backup to one known deployment; never write to a manifest-supplied path."""
+    target = manifest.get("target")
+    if not isinstance(target, dict):
+        raise SyncError("备份缺少目标账号信息。")
+    account = target.get("account_id") or target.get("accountId")
+    profile = target.get("profile_id") or target.get("profileId")
+    check_component(account)
+    check_component(profile)
+    deployment = target.get("deployment")
+    saved = target.get("session_dir", target.get("sessionDir"))
+    if saved is not None and (
+        not isinstance(saved, str) or not saved or "\0" in saved or ".." in Path(saved).parts
+    ):
+        raise SyncError("备份的目标目录无效。")
+
+    candidates = [layout]
+    if layout.claude_dir.name in {"Claude", "Claude-3p"}:
+        sibling = layout.claude_dir.with_name("Claude-3p" if layout.claude_dir.name == "Claude" else "Claude")
+        if sibling.is_dir():
+            other = ClaudeLayout(sibling, layout.projects_dir)
+            other.backup_root = layout.backup_root
+            candidates.append(other)
+    matches = []
+    for candidate in candidates:
+        if deployment is not None and deployment != candidate.claude_dir.name:
+            continue
+        ref = candidate.profile_ref(account, profile)
+        if saved and Path(saved).resolve() != ref.session_dir.resolve():
+            continue
+        # Early backups without a deployment or path must identify one existing profile.
+        if not saved and not deployment and not ref.session_dir.is_dir() and ref.local_agent_dir is None:
+            continue
+        check_profile_path(candidate, ref)
+        matches.append((candidate, ref))
+    if len(matches) != 1:
+        raise SyncError("无法确定备份对应的账号、组织和部署模式。")
+    return matches[0]
+
+
+def _check_backup_inventory(directory: Path, manifest: dict[str, Any], files: dict[str, Path]) -> None:
+    count = manifest.get("targetCountBefore")
+    if not directory.is_dir() or type(count) is not int or count != len(files):
+        raise SyncError("备份目录缺失或会话文件数量不符。")
+    if "indexHashes" not in manifest and "kind" not in manifest:
+        return  # v0.4 and older index-only snapshots recorded a count, not hashes.
+    hashes = manifest.get("indexHashes")
+    if (not isinstance(hashes, dict) or hashes.keys() != files.keys()
+            or any(not isinstance(d, str) or not re.fullmatch("[0-9a-f]{64}", d) for d in hashes.values())):
+        raise SyncError("备份会话文件与校验清单不符。")
+
+
+def validate_backup_indexes(backup_dir: Path, manifest: dict[str, Any]) -> dict[str, str]:
+    directory = backup_dir / "target-before-sync"
+    files = index_files(directory)
+    _check_backup_inventory(directory, manifest, files)
+    hashes = {name: file_sha256(path) for name, path in files.items()}
+    if "indexHashes" in manifest and manifest["indexHashes"] != hashes:
+        raise SyncError("备份会话内容校验失败。")
+    return hashes
+
+
+def resolve_backup(layout: ClaudeLayout, backup_id: str) -> tuple[Path, dict[str, Any]]:
+    check_component(backup_id)
+    directory = layout.backup_root.resolve() / backup_id
+    path = directory / "manifest.json"
+    if directory.is_symlink() or not directory.is_dir() or path.is_symlink() or not path.is_file():
+        raise SyncError("未找到有效的备份目录或清单。")
+    try:
+        manifest = safe_load_json(path)
+    except (OSError, ValueError, RecursionError) as exc:
+        raise SyncError("无法读取备份清单。") from exc
+    if not isinstance(manifest, dict) or manifest.get("kind") not in (None, "index-mirror", "account-import"):
+        raise SyncError("备份清单无效。")
+    return directory, manifest
+
+
 def list_backups(layout: ClaudeLayout, limit: int = 100) -> list[dict[str, Any]]:
-    if not layout.backup_root.exists():
+    if limit <= 0 or not layout.backup_root.is_dir():
         return []
+    # Random suffixes and different deployment time zones make name order unreliable.
+    dated = []
+    for directory in layout.backup_root.iterdir():
+        try:
+            dated.append((directory.lstat().st_mtime_ns, directory))
+        except FileNotFoundError:
+            continue
     backups: list[dict[str, Any]] = []
-    for directory in sorted(layout.backup_root.iterdir(), reverse=True):
-        if not directory.is_dir():
+    for _, directory in sorted(dated, reverse=True):
+        try:
+            _, manifest = resolve_backup(layout, directory.name)
+        except (SyncError, OSError):
             continue
-        manifest = safe_load_json(directory / "manifest.json")
-        if not isinstance(manifest, dict):
-            continue
-        target_files = local_json_files(directory / "target-before-sync")
+        files: dict[str, Path] = {}
+        target = None
+        error = None
+        try:
+            selected, ref = backup_target(layout, manifest)
+            deployment = selected.claude_dir.name
+            target = manifest["target"] | {
+                "accountId": ref.account_id, "profileId": ref.profile_id,
+                "deployment": deployment, "accountKey": f"{deployment}/{ref.account_id}",
+            }
+            indexes = directory / "target-before-sync"
+            files = index_files(indexes)
+            # Listing checks names and counts only. Hash the actual bytes on restore.
+            _check_backup_inventory(indexes, manifest, files)
+        except SyncError as exc:
+            error = str(exc)
+        except (OSError, RuntimeError):
+            error = "无法读取备份文件或目标目录。"
         backups.append(
             {
                 "id": directory.name,
                 "path": str(directory),
+                "kind": manifest.get("kind", "index-mirror"),
+                "integrity": "invalid" if error else ("checksummed" if "indexHashes" in manifest else "legacy"),
+                "restoreError": error,
                 "createdAt": manifest.get("createdAt"),
                 "source": manifest.get("source"),
-                "target": manifest.get("target"),
+                "target": target,
                 "sourceCount": manifest.get("sourceCount", 0),
-                "targetCountBefore": manifest.get("targetCountBefore", len(target_files)),
-                "backupFileCount": len(target_files),
-                "contextFileCount": len(manifest.get("mutations", [])),
+                "targetCountBefore": manifest.get("targetCountBefore", len(files)),
+                "backupFileCount": len(files),
+                "contextFileCount": len(manifest["mutations"]) if isinstance(manifest.get("mutations"), list) else 0,
                 "counts": {
-                    "added": len(manifest.get("added", [])),
-                    "updated": len(manifest.get("updated", [])),
-                    "deleted": len(manifest.get("deleted", [])),
+                    key: len(manifest[key]) if isinstance(manifest.get(key), list) else 0
+                    for key in ("added", "updated", "deleted")
                 },
             }
         )
         if len(backups) >= limit:
             break
-    return backups
-
-
-def resolve_backup(layout: ClaudeLayout, backup_id: str) -> tuple[Path, dict[str, Any]]:
-    backup_root = layout.backup_root.resolve()
-    backup_dir = (backup_root / backup_id).resolve()
-    if backup_dir.parent != backup_root or not backup_dir.is_dir():
-        raise SyncError("Unknown backup.")
-    manifest = safe_load_json(backup_dir / "manifest.json")
-    if not isinstance(manifest, dict):
-        raise SyncError("Backup manifest is missing or invalid.")
-    return backup_dir, manifest
+    return sorted(backups, key=lambda row: str(row["createdAt"]), reverse=True)
 
 
 def restore_backup_workflow(
@@ -512,24 +608,29 @@ def restore_backup_workflow(
         if progress:
             progress(step_id, label, state, detail)
 
+    started_at = iso_now()
+    emit("scan", "校验备份", "running")
     backup_dir, manifest = resolve_backup(layout, backup_id)
-    target_data = manifest.get("target")
-    if not isinstance(target_data, dict):
-        raise SyncError("Backup target is missing.")
-    account_id = target_data.get("account_id") or target_data.get("accountId")
-    profile_id = target_data.get("profile_id") or target_data.get("profileId")
-    if not isinstance(account_id, str) or not isinstance(profile_id, str):
-        raise SyncError("Backup target identifiers are invalid.")
-
+    if manifest.get("kind") == "account-import":
+        raise SyncError("迁移备份需要同时恢复上下文和会话。")
+    layout, target = backup_target(layout, manifest)
     source = ProfileRef("backup", backup_id, backup_dir / "target-before-sync", None)
-    target = layout.profile_ref(account_id, profile_id)
-    emit("scan", "读取备份", "completed", f"发现 {len(local_json_files(source.session_dir))} 个会话")
-    source_health = doctor_profile(layout, source)
-    if not source_health["ok"]:
-        raise SyncError("Backup transcript validation failed.")
+    incoming = validate_backup_indexes(backup_dir, manifest)
+    before = index_hashes(target.session_dir)
+    if not doctor_profile(layout, source)["ok"]:
+        raise SyncError("备份中的索引或关联对话记录无效。")
+    emit("scan", "校验备份", "completed", f"发现 {len(incoming)} 个会话")
     plan_detail = detailed_plan(source, target)
     require_idle_branches(target, stale_resume_ids(plan_detail))
     emit("mirror", "恢复备份", "running", None)
+
+    health: dict[str, Any] = {}
+
+    def verify_target() -> None:
+        health.update(doctor_profile(layout, target))
+        if not health["ok"]:
+            raise SyncError("恢复后的索引或关联对话记录无效。")
+
     result = mirror_sessions(
         layout,
         source,
@@ -537,20 +638,23 @@ def restore_backup_workflow(
         dry_run=False,
         delete=True,
         allow_empty_source=True,
+        expected_source=incoming,
+        expected_target=before,
+        verify_target=verify_target,
     )
-    health = doctor_profile(layout, target)
-    if not health["ok"]:
-        raise SyncError("Restored target failed transcript validation.")
     emit("mirror", "恢复备份", "completed", f"已恢复 {result['targetCountAfter']} 个会话")
     return {
         "id": str(uuid.uuid4()),
         "operation": "restore",
         "status": "success",
-        "startedAt": iso_now(),
+        "startedAt": started_at,
         "completedAt": iso_now(),
         "backupId": backup_id,
         "source": {"accountId": "backup", "profileId": backup_id, "label": backup_id},
-        "target": {"accountId": account_id, "profileId": profile_id, "label": target.label},
+        "target": {
+            "accountId": target.account_id, "profileId": target.profile_id, "label": target.label,
+            "deployment": layout.claude_dir.name, "accountKey": f"{layout.claude_dir.name}/{target.account_id}",
+        },
         "counts": plan_detail["counts"],
         "targetCountAfter": result["targetCountAfter"],
         "backup": result.get("backup"),
