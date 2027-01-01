@@ -181,6 +181,13 @@ function Details({ row, backups, openBackup, onReveal }) {
     ["分支更新", !backup && item.counts?.branchChanged > 0 && item.counts.branchChanged + " 个会话"],
     [kind === "check" ? "已查会话" : "会话数量", Number.isInteger(item.targetCountAfter) &&
       (Number.isInteger(item.targetCountBefore) ? item.targetCountBefore + " → " : "") + item.targetCountAfter],
+    ["换号接续", Number.isInteger(context?.sourceCovered) && [
+      `${context.sourceCovered} / ${item.sourceCount} 个来源入口`,
+      context.keptNewer > 0 && `保留 ${context.keptNewer} 个较新目标`,
+      context.continuedBranches > 0 && `${context.continuedBranches} 个已接续至后续分支`,
+    ].filter(Boolean).join(" · ")],
+    ["旧分支", Number.isInteger(context?.priorCount) && `${context.priorCount - context.priorUnavailable} / ${context.priorCount} 份可用`],
+    ["记忆与指令", Number.isInteger(context?.sourceMemory) && `${context.verifiedMemory} / ${context.sourceMemory} 份内容未变`],
     ["关联数据", context && [
       Number.isInteger(context.projectCount) && context.projectCount + " 个项目",
       Number.isInteger(context.memoryFileCount) && context.memoryFileCount + " 个记忆文件",

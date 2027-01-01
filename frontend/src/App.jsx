@@ -5,6 +5,7 @@ import {
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { apiRequest, countChanges, emptySelection, previewUrl, selectionForJob, terminalStatuses, uploadPackage } from "./api.js";
 import { accountName, formatDate, formatRelative } from "./format.js";
+import SwitchCheck from "./SwitchCheck";
 import ScopeDialog from "./ScopeDialog";
 import HistoryView from "./HistoryView";
 import { EmailDialog, PackageDialog, SettingsView } from "./Preferences";
@@ -490,6 +491,8 @@ export default function App() {
           <ChevronRight size={13} /><span className="header-view">{page.label}</span>
         </div>
         <div className="header-actions">
+          {view === "sync" && <button className="handoff-action" type="button" disabled={busy || refreshing || offline}
+            onClick={() => setDialog({ type: "switch-check" })}><ShieldCheck size={15} />换号自检</button>}
           <span className={`local-status ${offline ? "offline" : ""}`}><span />{offline ? "连接中断" : "本机运行"}</span>
           <IconButton label="刷新" onClick={refresh} disabled={refreshing || busy}>
             <RefreshCw className={refreshing ? "spin" : ""} size={16} />
@@ -547,6 +550,8 @@ export default function App() {
         <p className="workspace-footnote"><ShieldCheck size={13} />仅处理本机数据，与 Anthropic 无官方关联。</p>
       </main>
     </div>
+    {dialog?.type === "switch-check" && <SwitchCheck accounts={state.accounts} onClose={closeDialog}
+      onSettings={() => { closeDialog(); navigate("settings"); }} />}
     {showProgress && <TaskDialog task={task}
       retryImport={retryFile?.jobId === task.job.id ? () => openUpload(retryFile) : null} />}
     {dialog?.type === "scope" && <ScopeDialog snapshot={dialog.snapshot} onClose={closeDialog}
@@ -566,8 +571,8 @@ export default function App() {
     {dialog?.type === "remove" && <RemoveDialog item={dialog.item} accounts={state.accounts} pending={pending}
       onClose={closeDialog} onConfirm={() => submit("/api/storage/remove", { id: dialog.item.id }, "cleanup")} />}
     {dialog?.type === "automatic" && <Dialog title="开启换号自动同步？" onClose={closeDialog} pending={pending}>
-      <p className="review-info">普通模式切换登录账号后，将上一个账号的会话入口合并到新账号。目标独有入口会保留，相同 ID 的入口可能被覆盖。</p>
-      <p className="dialog-note">工作区不明确、目标有更新进度或相关会话仍在运行时，会跳过本次同步。实际写入前会自动备份。</p>
+      <p className="review-info">普通模式换号后，合并上个账号的可用入口。保留目标独有入口、同一转录的较新进度和已确认的后续分支。</p>
+      <p className="dialog-note">找不到转录或分支有冲突时，跳过相关入口并提示核对。工作区不明确、索引损坏或登录变化时会停止写入。写入前自动备份。</p>
       <div className="dialog-actions">
         <button className="secondary-button" type="button" data-autofocus disabled={pending} onClick={closeDialog}>取消</button>
         <button className="primary-button" type="button" disabled={pending} onClick={() => submit("/api/settings", { autoSync: true })}>开启自动同步</button>

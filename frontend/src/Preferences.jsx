@@ -28,7 +28,7 @@ export function SettingsView({ settings, onUpdate, saving, theme, onThemeChange 
           </div>
           <div className="setting-copy">
             <strong>普通模式换号自动同步</strong>
-            <span>普通模式换号后合并到新账号，保留目标独有入口。工作区不明确或目标进度更新时会暂停。</span>
+            <span>换号时合并可用会话，保留较新进度。可在「账号同步」页先做换号自检。</span>
           </div>
           <Toggle
             checked={settings.autoSync}
@@ -57,10 +57,12 @@ export function SettingsView({ settings, onUpdate, saving, theme, onThemeChange 
           <span>最近自动同步</span>
           <strong>{settings.lastAutoSyncAt ? formatDate(settings.lastAutoSyncAt) : "尚未运行"}</strong>
         </div>
+        {settings.lastAutoWarning && <div className="settings-error automatic-note"><AlertCircle size={16} />{settings.lastAutoWarning}</div>}
         {settings.lastAutoError && (
           <div className="settings-error">
             <AlertCircle size={16} />
-            {settings.lastAutoError}
+            {settings.lastAutoError.startsWith("Delayed verification failed") ? "上次自动同步延迟复查时，目标分支发生了变化。可用换号自检查看当前状态。" :
+              settings.lastAutoError.startsWith("Immediate verification failed") ? "上次自动同步写入后，目标列表发生了变化。请核对运行记录。" : settings.lastAutoError}
           </div>
         )}
       </section>

@@ -75,6 +75,15 @@ async function accountFlow({ page, base, btn, label, dialog, audit, scratch }) {
   const source = label("来源账号");
   await page.locator(".quick-choice").first().waitFor();
   await audit("explicit source picker");
+  const originalEvents = await get("/api/history");
+  await btn("换号自检").click();
+  await dialog.getByText("需手动核对", { exact: true }).waitFor();
+  await dialog.getByText("me@example.com", { exact: true }).waitFor();
+  await audit("read-only account switch check with ambiguous target");
+  await btn("重新检查").click();
+  await dialog.getByText("需手动核对", { exact: true }).waitFor();
+  await btn("完成").click();
+  assert.deepEqual(await get("/api/history"), originalEvents);
   assert.equal(await targetCount(), 9);
   await page.locator(".quick-choice").filter({ hasText: "lin@example.com" }).filter({ hasText: "studio" }).click();
   await page.locator(".cmp-sessions summary").first().waitFor();
@@ -305,6 +314,10 @@ try {
   await session("single", 390, 844, "dark", async ({ page, btn, audit }) => {
     await page.locator(".welcome-guide").waitFor();
     await audit("one local account");
+    await btn("换号自检").click();
+    await page.getByText(/本机还没有其他普通模式账号/).waitFor();
+    await audit("compact dark switch check");
+    await btn("完成").click();
     await btn("打开侧栏").focus();
     await page.keyboard.press("Enter");
     await page.waitForFunction(() => document.activeElement?.getAttribute("aria-label") === "关闭侧栏");
@@ -316,6 +329,9 @@ try {
   await session("empty", 320, 650, "light", async ({ page, audit }) => {
     await page.locator(".welcome-guide").waitFor();
     await audit("empty first launch");
+    await page.getByRole("button", {name: "换号自检"}).click();
+    await page.getByRole("dialog").getByRole("alert").waitFor();
+    await audit("empty switch check explains how to sign in");
   });
 } finally {
   await browser.close();

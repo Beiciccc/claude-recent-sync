@@ -90,6 +90,10 @@ function Results({ job }) {
     {values.length > 0 && <div className="result-grid">
       {values.map(([value, label]) => <div key={label}><strong>{value}</strong><span>{label}</span></div>)}
     </div>}
+    {Number.isInteger(result.context?.sourceCovered) && <p className="task-message">
+      接续 {result.context.sourceCovered} / {result.sourceCount} 个来源入口，保留 {result.context.keptNewer} 个较新目标。
+      {result.context.verifiedMemory} / {result.context.sourceMemory} 份记忆与全局指令内容未变。
+    </p>}
     {result.warning && operation !== "check" && <p className="task-message review-warning">{result.warning}</p>}
     <HealthIssues health={result.targetHealth} />
     {operation === "import" && <p className="task-message">已在本机解密，尚未写入目标工作区。请继续核对项目路径和差异。</p>}
