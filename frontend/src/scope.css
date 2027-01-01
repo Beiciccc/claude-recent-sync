@@ -72,3 +72,4 @@
   .picker-workspace .workspace-picker { gap: 4px; }
   .scope-button { gap: 4px; padding-inline: 5px; }
 }
+.scope-meta em { display: block; font-size: 11px; color: var(--warning); font-style: normal; }

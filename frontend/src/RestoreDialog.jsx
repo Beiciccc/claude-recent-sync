@@ -65,8 +65,8 @@ export default function RestoreDialog({ backup, accounts, token, onCancel, onCon
     <div className="restore-target">
       <strong>{accountName(target, accounts)}</strong>
       <span>{modeName(target)} · {target.profileId || target.profile_id}</span>
-      <span>账号 ID　{target.accountId || target.account_id}</span>
-      <span>备份时间　{formatDate(backup.createdAt)}</span>
+      <span>账号 ID {target.accountId || target.account_id}</span>
+      <span>备份时间 {formatDate(backup.createdAt)}</span>
     </div>
     {error ? <p className="form-error" role="alert">{error}</p> : !review ?
       <p className="review-note" role="status"><LoaderCircle size={15} className="spin" />正在校验备份并比较工作区</p> :

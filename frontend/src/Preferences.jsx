@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import {
   Activity, AlertCircle, Check, Clock3, Copy, Download, Eye, EyeOff, Laptop,
-  LoaderCircle, Lock, Mail, Monitor, Moon, Sun, Upload, X,
+  LoaderCircle, Lock, Mail, Monitor, Moon, Sun, Upload,
 } from "lucide-react";
 import { apiRequest } from "./api.js";
 import { formatBytes, formatDate, modeName } from "./format.js";

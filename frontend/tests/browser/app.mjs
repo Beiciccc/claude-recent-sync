@@ -76,7 +76,7 @@ async function accountFlow({ page, base, btn, label, dialog, audit, scratch }) {
   await page.locator(".quick-choice").first().waitFor();
   await audit("explicit source picker");
   assert.equal(await targetCount(), 9);
-  await page.locator(".quick-choice").filter({ hasText: "lin@example.com" }).click();
+  await page.locator(".quick-choice").filter({ hasText: "lin@example.com" }).filter({ hasText: "studio" }).click();
   await page.locator(".cmp-sessions summary").first().waitFor();
   assert.equal(await source.inputValue(), "Claude/lin");
   assert.equal(await btn("合并").getAttribute("aria-pressed"), "true");
@@ -84,6 +84,10 @@ async function accountFlow({ page, base, btn, label, dialog, audit, scratch }) {
   await audit("merge preview at 1280 x 800");
   await btn("交换来源和目标").click();
   await page.waitForFunction(() => document.querySelector('[aria-label="来源账号"]').value === "Claude/me");
+  await page.locator(".scope-button").click();
+  await btn(/跳过目标较新的/).click();
+  await dialog.getByText(/已选 7 个会话/).waitFor();
+  await btn("取消").click();
   await btn("交换来源和目标").click();
   await btn("镜像").click();
   await page.locator(".summary-deleted").waitFor();

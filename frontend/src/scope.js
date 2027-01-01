@@ -42,3 +42,18 @@ export function scopeSummary(rows, selected) {
   }
   return { projects: projects.size, bytes };
 }
+
+// A shortcut must select exactly the profile whose count and date it showed.
+// Local Agent can create empty workspaces; those are destinations only.
+export function workspaceOptions(accounts, selection, receiving) {
+  const other = receiving ? "source" : "target";
+  return accounts.flatMap((account) => {
+    if (receiving && account.isPackage) return [];
+    return account.profiles.filter((profile) =>
+      (receiving || profile.sessionCount > 0) &&
+      !(account.key === selection[other] && profile.profileId === selection[other + "Profile"]))
+      .sort((a, b) => Number(b.profileId === account.defaultProfileId) - Number(a.profileId === account.defaultProfileId)
+        || (b.newestSessionMtime || 0) - (a.newestSessionMtime || 0))
+      .map((profile) => ({ account, profile }));
+  });
+}

@@ -15,6 +15,9 @@ const issues = {
 export default function ScopeDialog({ snapshot, onClose, onApply }) {
   const { sourceSessions: sessions, selectedIndexes } = snapshot;
   const rows = useMemo(() => scopeRows(sessions), [sessions]);
+  const newer = useMemo(() => new Set(snapshot.plan.sessions.filter((entry) => entry.targetAhead)
+    .map((entry) => entry.indexName)), [snapshot.plan]);
+  const newerRows = rows.filter((row) => newer.has(row.indexName));
   const projects = useMemo(() => [...new Set(rows.map((row) => row.cwd).filter(Boolean))]
     .sort((a, b) => a.localeCompare(b, "zh-CN")), [rows]);
   const [selected, setSelected] = useState(() => selectedIndexes
@@ -71,6 +74,10 @@ export default function ScopeDialog({ snapshot, onClose, onApply }) {
           setSelected(toggleScope(selected, available, e.target.checked));
           setAnchor(null);
         }} />选择匹配项（{available.length}）</label>
+      {newerRows.length > 0 && <button type="button" disabled={!newerRows.some((row) => selected.has(row.indexName))}
+        onClick={() => { setSelected(toggleScope(selected, newerRows, false)); setAnchor(null); }}>
+        跳过目标较新的 {newerRows.length} 个
+      </button>}
       <button type="button" aria-pressed={filters.onlySelected}
         onClick={() => change({ onlySelected: !filters.onlySelected })}>只看已选</button>
       <button type="button" disabled={!selected.size} onClick={() => { setSelected(new Set()); setAnchor(null); }}>清空选择</button>
@@ -84,7 +91,7 @@ export default function ScopeDialog({ snapshot, onClose, onApply }) {
             <strong title={row.label}>{row.label}</strong>
             <span title={row.cwd}>{row.cwd || row.indexName}</span>
           </span>
-          <span className="scope-meta">{row.invalid ? issues[row.issue] || "转录异常" : formatBytes(row.transcriptBytes)}
+          <span className="scope-meta">{newer.has(row.indexName) && <em>目标进度较新</em>}{row.invalid ? issues[row.issue] || "转录异常" : formatBytes(row.transcriptBytes)}
             <span>{formatRelative(row.lastActivityAtIso)}</span></span>
         </label>))}
       {matches.length > limit && <button type="button" className="scope-more"

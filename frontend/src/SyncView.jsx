@@ -5,6 +5,7 @@ import {
 } from "lucide-react";
 import { useState } from "react";
 import Comparison from "./Comparison";
+import { workspaceOptions } from "./scope.js";
 import { countChanges } from "./api.js";
 import { accountName, formatDate, formatRelative, healthCount, modeName, shortId } from "./format.js";
 import { Address, Avatar, Dialog, IconButton } from "./ui";
@@ -98,8 +99,7 @@ function Welcome({ snapshot, selection, onSelect, onImport, onRefresh, onExport,
   const target = selection.target;
   const needsTarget = Boolean(selection.source && !target);
   const local = snapshot.accounts.filter((item) => !item.isPackage);
-  const options = snapshot.accounts.filter((item) => needsTarget ? !item.isPackage :
-    (item.key !== target || item.profiles.filter((p) => p.sessionCount).length > 1) && item.sessionCount > 0);
+  const options = workspaceOptions(snapshot.accounts, selection, needsTarget);
   if (!local.length) return <section className="welcome-guide">
     <div className="welcome-illustration"><FolderInput size={26} /></div>
     <div><h2>连接本机 Claude Desktop</h2>
@@ -107,8 +107,7 @@ function Welcome({ snapshot, selection, onSelect, onImport, onRefresh, onExport,
     </div>
     <button type="button" className="secondary-button" disabled={disabled} onClick={onRefresh}><RefreshCw size={15} />重新检测</button>
   </section>;
-  if (!options.length || (local.length === 1 && !snapshot.accounts.some((item) => item.isPackage)
-      && local[0].profiles.filter((p) => p.sessionCount).length < 2 && !needsTarget)) {
+  if (!options.length) {
     return <section className="welcome-guide">
       <div className="welcome-illustration"><HardDrive size={26} /></div>
       <div><h2>{local.length === 1 ? "已发现一个本机账号" : "暂时没有其他可用会话"}</h2>
@@ -119,24 +118,25 @@ function Welcome({ snapshot, selection, onSelect, onImport, onRefresh, onExport,
   }
   return <section className="source-options">
     <div className="options-heading">
-      <h2>{needsTarget ? "选择接收会话的账号" : "从哪里同步？"}</h2>
+      <h2>{needsTarget ? "选择目标工作区" : "选择来源工作区"}</h2>
       {needsTarget && !selection.source?.startsWith("package:") ?
         <button type="button" disabled={disabled} onClick={onExport}>只导出来源账号 <ArrowRight size={14} /></button> :
         <button type="button" disabled={disabled} onClick={onImport}><PackageOpen size={15} />导入迁移包</button>}
     </div>
     <div className="quick-options">
-      {options.map((row) => {
-        const last = Math.max(...row.profiles.map((p) => p.newestSessionMtime || 0));
+      {options.map(({ account: row, profile }) => {
+        const last = profile.newestSessionMtime || 0;
         const duplicate = row.email && snapshot.accounts.filter((other) => other.email === row.email).length > 1;
-        return <button type="button" key={row.key} className="quick-choice" disabled={disabled} title={row.displayName}
-          onClick={() => onSelect(needsTarget ? "target" : "source", row.key)}>
+        return <button type="button" key={JSON.stringify([row.key, profile.profileId])} className="quick-choice"
+          disabled={disabled} title={row.displayName + " · " + profile.profileId}
+          onClick={() => onSelect(needsTarget ? "target" : "source", row.key, false, profile.profileId)}>
           {row.isPackage ? <span className="avatar"><PackageOpen size={15} /></span> : <Avatar label={row.displayName} />}
           <span className="choice-details">
             <strong><Address name={row.displayName} /></strong>
-            <small>{row.modeLabel} · {duplicate && shortId(row.accountId) + " · "}{row.isPackage ? formatDate(row.createdAt) : row.profiles.length + " 个工作区"}
-              {row.key === target && " · 当前目标"}</small>
+            <small>{row.modeLabel} · {duplicate && shortId(row.accountId) + " · "}{shortId(profile.profileId)}
+              {row.key === target && " · 同账号其他工作区"}{row.isPackage && " · " + formatDate(row.createdAt)}</small>
           </span>
-          <span className="choice-count">{row.sessionCount} 个会话<small>{last > 0 ? formatRelative(last * 1000) : ""}</small></span>
+          <span className="choice-count">{profile.sessionCount} 个会话<small>{last > 0 ? formatRelative(last * 1000) : ""}</small></span>
           <ChevronRight size={16} />
         </button>;
       })}
@@ -187,7 +187,7 @@ export function SyncReview({ snapshot, pending, onClose, onConfirm }) {
         <span>{i ? "目标" : "来源"}</span>
         <div><strong>{accountName(item, snapshot.accounts)}</strong>
           <small>{!i && fromPackage && "迁移包 · "}{modeName(item)} · {item.profileId}</small>
-          <small>账号 ID　{item.accountId}</small>
+          <small>账号 ID {item.accountId}</small>
         </div>
       </div>)}
     </div>
@@ -222,7 +222,7 @@ export function HealthIssues({ health }) {
   if (!health || health.ok) return null;
   return <ul className="health-issues" tabIndex={0}>
     {(health.invalidIndexes || []).map((name) => <li key={name}><code>{name}</code> 索引无效</li>)}
-    {(health.missingTranscripts || []).map((item) => <li key={item.index}><code>{item.index}</code> 无法定位唯一转录<small>会话 ID　{item.cliSessionId}</small></li>)}
+    {(health.missingTranscripts || []).map((item) => <li key={item.index}><code>{item.index}</code> 无法定位唯一转录<small>会话 ID {item.cliSessionId}</small></li>)}
     {(health.invalidTranscripts || []).map((item) => <li key={item.index}><code>{item.index}</code> {reasons[item.reason] || "转录异常"}{item.line ? ` · 第 ${item.line} 行` : ""}</li>)}
   </ul>;
 }
@@ -256,10 +256,10 @@ export default function SyncView({ snapshot, selection, onSelection, onDraft, on
   const merge = selection.mode === "merge";
   const counts = plan.counts;
 
-  function select(side, value, profileOnly = false) {
+  function select(side, value, profileOnly = false, profile = null) {
     const next = { ...selection, mappings: side === "source" ? {} : selection.mappings, ...(profileOnly
       ? { [side + "Profile"]: value }
-      : { [side]: value, [side + "Profile"]: null }) };
+      : { [side]: value, [side + "Profile"]: profile }) };
     if (side === "source") {
       next.selectedIndexes = null;
       next.mode = "merge";
