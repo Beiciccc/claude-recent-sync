@@ -34,6 +34,12 @@ class ProfileRef:
     local_agent_dir: Path | None
     selected_indexes: tuple[str, ...] | None = None
 
+    def same_code_workspace(self, other: ProfileRef) -> bool:
+        # Desktop may initialize its optional agent folder after Code is ready.
+        return (self.account_id, self.profile_id, self.session_dir) == (
+            other.account_id, other.profile_id, other.session_dir
+        )
+
     @property
     def label(self) -> str:
         return f"{self.account_id}/{self.profile_id}"

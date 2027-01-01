@@ -11,21 +11,40 @@ from . import workflow
 from .accounts import account_context, memory_hash
 from .bundles import regular_files
 from .cli import (
-    ClaudeLayout, ProfileRef, SyncError, doctor_profile, index_hashes, index_metadata,
-    inspect_transcript, mirror_sessions, read_session_index, valid_component,
+    ClaudeLayout,
+    ProfileRef,
+    SyncError,
+    doctor_profile,
+    index_hashes,
+    index_metadata,
+    inspect_transcript,
+    mirror_sessions,
+    read_session_index,
+    valid_component,
 )
 from .workflow import (
-    detailed_plan, health_error, iso_now, require_idle_branches, stale_resume_ids,
-    target_ahead, unchanged_gaps, unresolved,
+    detailed_plan,
+    health_error,
+    iso_now,
+    require_idle_branches,
+    session_view,
+    target_ahead,
+    unchanged_gaps,
+    unresolved,
 )
 
 
-def prior_ids(path: Path) -> set[str]:
-    """Only an explicit local continuation list establishes ancestry, never a title or fork."""
-    values = read_session_index(path).get("priorCliSessionIds")
-    if not isinstance(values, list):
-        return set()
-    return {value for value in values if valid_component(value)}
+def branch_chain(path: Path, sid: str) -> frozenset[str] | None:
+    """Include the head. Neither titles nor fork references prove continuity."""
+    data = read_session_index(path)
+    if not valid_component(sid) or data.get("cliSessionId") != sid:
+        return None
+    prior = data.get("priorCliSessionIds")
+    if prior is None:
+        return frozenset({sid})
+    if not isinstance(prior, list) or any(not valid_component(value) or value == sid for value in prior):
+        return None
+    return frozenset([sid, *prior])
 
 
 def same_project(left: dict, right: dict) -> bool:
@@ -42,51 +61,75 @@ class SwitchScope:
     missing: dict[str, str] = field(default_factory=dict)
     retained_gaps: dict[str, str] = field(default_factory=dict)
     changed: set[str] = field(default_factory=set)
+    chains: dict[str, frozenset[str]] = field(default_factory=dict)
+    landings: dict[str, dict] = field(default_factory=dict)
+    write_targets: set[str] = field(default_factory=set)
+
+    @property
+    def prior(self):
+        return {sid for name, chain in self.chains.items() for sid in chain
+                if sid != self.landings[name]["cliSessionId"]}
 
     @property
     def covered(self):
         return self.accepted | self.protected
 
 
+def _landing(row, left_chain, right_chain):
+    """Choose a whole index only when it preserves both recorded histories."""
+    left, right = row["source"], row["target"]
+    if not left_chain:
+        return None
+    if not right:
+        return left
+    if not right_chain or not same_project(left, right):
+        return None
+    # A cycle is not an ordering. The newer branch must explicitly contain
+    # every known older ID, even when the two indexes now share a head.
+    if (row["branchChanged"] and left["cliSessionId"] in right_chain
+            and right["cliSessionId"] in left_chain):
+        return None
+    if not row["targetAhead"] and right_chain <= left_chain:
+        return left
+    if left_chain <= right_chain and (
+        (not row["branchChanged"] and row["targetAhead"]) or not target_ahead(right, left)
+    ):
+        return right
+    return None
+
+
 def choose_scope(source, target, plan, source_health, target_health):
     scope = SwitchScope(missing=unresolved(source_health), retained_gaps=unresolved(target_health))
-    busy = {proc.get("resumeId") for proc in workflow.target_backend_processes(target, stale_resume_ids(plan))}
+    updated = {row["target"]["cliSessionId"] for row in plan["sessions"] if row["kind"] == "updated"}
+    busy = {proc.get("resumeId") for proc in workflow.target_backend_processes(target, updated)}
     for row in plan["sessions"]:
         name = row["indexName"]
         left, right = row["source"], row["target"]
         if not left or name in scope.missing:
             continue
         sid = left["cliSessionId"]
-        if name in scope.retained_gaps:
-            # An unavailable target cannot safely be replaced or subsequently restored.
+        left_chain = branch_chain(source.session_dir / name, sid)
+        right_chain = branch_chain(target.session_dir / name, right["cliSessionId"]) if right else None
+        preferred = _landing(row, left_chain, right_chain)
+        if (name in scope.retained_gaps or preferred is None or
+                (preferred is left and row["kind"] == "updated" and right["cliSessionId"] in busy)):
             scope.conflicts.add(name)
             continue
-        if right and row["branchChanged"]:
-            tid = right["cliSessionId"]
-            if tid in busy:
-                scope.conflicts.add(name)
-                continue
-            source_continues = tid in prior_ids(source.session_dir / name)
-            target_continues = sid in prior_ids(target.session_dir / name)
-            if same_project(left, right) and target_continues and not source_continues and not target_ahead(right, left):
-                scope.protected[name] = sid
+        scope.landings[name] = preferred
+        scope.chains[name] = left_chain if preferred is left else right_chain
+        if preferred is right:
+            scope.protected[name] = sid
+            if row["branchChanged"]:
                 scope.previous.add(name)
-                continue
-            if not (source_continues and not target_continues and not row["targetAhead"] and same_project(left, right)):
-                scope.conflicts.add(name)
-                continue
-        elif right and row["targetAhead"]:
-            if same_project(left, right):
-                scope.protected[name] = sid
-            else:
-                scope.conflicts.add(name)
             continue
         scope.accepted[name] = sid
         if row["kind"] != "unchanged":
             scope.changed.add(name)
+            if right:
+                scope.write_targets.add(right["cliSessionId"])
     if not scope.covered:
         if scope.conflicts:
-            raise SyncError("会话分支不同或目标已有更新进度，无法确认接续关系，请手动核对。")
+            raise SyncError("现有项目、分支或运行状态不支持安全更新，请手动核对。")
         raise SyncError("来源工作区没有可接续的转录。所有入口均已保留，请手动核对。")
     return scope
 
@@ -100,21 +143,42 @@ def memory_versions(layout, roots):
     return versions
 
 
+def unavailable_directories(sessions):
+    """A reachable conversation does not guarantee that its working tree exists."""
+    active, archived = set(), set()
+    for session in sessions:
+        path = session.get("cwd")
+        try:
+            exists = path and Path(path).is_absolute() and Path(path).is_dir()
+        except (OSError, ValueError):
+            exists = False
+        if not exists:
+            (archived if session.get("isArchived") else active).add(path or "")
+    return active, archived - active
+
+
 def verify_coverage(layout, source, target, scope, original_primary, original_prior, original_roots):
     """Check reachable branches after the write, including newer target continuations."""
     available = layout.build_transcript_index(requested=original_primary | original_prior)
     if not original_primary.issubset(available):
         raise SyncError("换号期间来源转录已变化，请刷新检查。")
+    verified = []
     for name, sid in scope.covered.items():
         path = target.session_dir / name
-        landing = index_metadata(path)
+        landing = session_view(path, name=name)
+        expected = scope.landings[name]
         origin = index_metadata(source.session_dir / name)
-        if not same_project(origin, landing):
+        if not landing or landing.get("invalid") or not same_project(expected, landing) or not same_project(origin, landing):
             raise SyncError("目标项目目录已变化，请核对工作区。")
-        if landing.get("cliSessionId") != sid and sid not in prior_ids(path):
+        actual = branch_chain(path, landing.get("cliSessionId"))
+        if not actual or not scope.chains[name].issubset(actual):
             raise SyncError("目标没有接续原来的对话分支，请手动核对。")
+        if target_ahead(landing, expected):
+            raise SyncError("目标对话进度在复查时发生回退，已停止后续操作，请手动核对。")
         if inspect_transcript(available[sid], deep=False).reason:
             raise SyncError("换号期间关联转录无法读取，请稍后重新检查。")
+        verified.append(landing)
+    unavailable_dirs, old_dirs = unavailable_directories(verified)
     context = account_context(layout, target)
     if not original_roots.issubset(context.pop("projectRoots")):
         raise SyncError("目标工作区缺少原会话的共享项目记忆目录。")
@@ -122,6 +186,7 @@ def verify_coverage(layout, source, target, scope, original_primary, original_pr
                         for sid in original_prior)
     context.update({"sourceCovered": len(scope.covered), "sourceUnavailable": len(scope.missing),
                     "keptNewer": len(scope.protected), "continuedBranches": len(scope.previous),
+                    "missingProjectDirs": len(unavailable_dirs), "missingArchivedDirs": len(old_dirs),
                     "manualReview": len(scope.conflicts), "priorCount": len(original_prior),
                     "priorUnavailable": missing_prior, "retainedMissing": len(scope.retained_gaps)})
     return context
@@ -147,7 +212,7 @@ def automatic_merge(layout: ClaudeLayout, source: ProfileRef, target: ProfileRef
     scope = choose_scope(source, target, plan, left, right)
     covered = source.select_indexes(list(scope.covered))
     primary = set(scope.covered.values())
-    prior = {sid for path in covered.index_paths() for sid in prior_ids(path)} - primary
+    prior = scope.prior
     original = account_context(layout, covered)
     roots = set(original.pop("projectRoots"))
     memories = memory_versions(layout, roots)
@@ -155,15 +220,13 @@ def automatic_merge(layout: ClaudeLayout, source: ProfileRef, target: ProfileRef
          f"共 {len(incoming)} 个入口，保留 {len(scope.protected)} 个较新目标，待核对 {len(scope.conflicts)} 个")
     emit("conflicts", "检查运行中的会话分支", "running")
     selected = source.select_indexes(list(scope.accepted)) if scope.accepted else None
-    selected_plan = detailed_plan(selected, target, delete=False) if selected else None
-    stale = stale_resume_ids(selected_plan) if selected_plan else set()
 
     def ready():
         if guard:
             guard()
         if source.index_hashes() != incoming:
             raise SyncError("来源在换号期间已改变，已停止写入。")
-        require_idle_branches(target, stale)
+        require_idle_branches(target, scope.write_targets)
 
     def verify():
         health = doctor_profile(layout, target)
@@ -210,12 +273,15 @@ def automatic_merge(layout: ClaudeLayout, source: ProfileRef, target: ProfileRef
     if scope.retained_gaps:
         warnings.append(f"目标有 {len(scope.retained_gaps)} 个原有失联入口，已原样保留。")
     if scope.conflicts:
-        warnings.append(f"{len(scope.conflicts)} 个入口的分支接续关系不明确，已保留目标，请手动核对。")
+        warnings.append(f"{len(scope.conflicts)} 个入口的项目、分支或运行状态需手动核对，已保留目标。")
+    if context["missingProjectDirs"]:
+        warnings.append(f"已关联的会话中有 {context['missingProjectDirs']} 个在用项目目录不可用，请核对原路径或挂载磁盘。")
     if context["priorUnavailable"]:
         warnings.append(f"{context['priorUnavailable']} 份旧分支转录暂时不可用。")
     if source.index_hashes() != incoming:
         warnings.append("来源在写入后发生了变化，请重新比较。")
-    if any(after.get(name) != incoming[name] for name in scope.accepted):
+    if (any(after.get(name) != incoming[name] for name in scope.accepted)
+            or any(after.get(name) != before[name] for name in scope.protected)):
         warnings.append("目标已继续活动或刷新元数据，未重复写入。")
     emit("settle", "只读复查接续状态", "completed",
          f"已接续 {len(scope.covered)}/{len(incoming)} 个入口，关联 {context['memoryFileCount']} 个项目记忆文件")
@@ -259,8 +325,7 @@ def switch_readiness(layout: ClaudeLayout, jobs, enabled: bool) -> dict:
     roots = context.pop("projectRoots")
     versions = memory_versions(layout, roots)
     active_missing = 0
-    old_dirs = set()
-    unavailable_dirs = set()
+    available_entries = []
     previous = set()
     primary = set()
     for name in initial:
@@ -270,10 +335,9 @@ def switch_readiness(layout: ClaudeLayout, jobs, enabled: bool) -> dict:
             active_missing += not meta.get("isArchived")
             continue
         primary.add(meta["cliSessionId"])
-        previous.update(prior_ids(path))
-        directory = meta.get("cwd")
-        if directory and not Path(directory).is_dir():
-            (old_dirs if meta.get("isArchived") else unavailable_dirs).add(directory)
+        previous.update(branch_chain(path, meta["cliSessionId"]) or ())
+        available_entries.append(meta)
+    unavailable_dirs, old_dirs = unavailable_directories(available_entries)
     previous.difference_update(primary)
     index = layout.build_transcript_index(requested=previous)
     unavailable_prior = sum(sid not in index or bool(inspect_transcript(index[sid], deep=False).reason)
@@ -291,14 +355,23 @@ def switch_readiness(layout: ClaudeLayout, jobs, enabled: bool) -> dict:
                 raise SyncError(health_error("目标", right))
             plan = detailed_plan(source, target, delete=False)
             scope = choose_scope(source, target, plan, left, right)
+            retained_dirs, _ = unavailable_directories(
+                row["target"] for row in plan["sessions"]
+                if row["kind"] == "retained" and row["indexName"] not in scope.retained_gaps
+            )
+            landing_prior = scope.prior
+            landing_index = layout.build_transcript_index(requested=landing_prior)
+            missing_prior = sum(sid not in landing_index or bool(inspect_transcript(landing_index[sid], deep=False).reason)
+                                for sid in landing_prior)
             if index_hashes(target.session_dir) != before:
                 raise SyncError("目标列表在检查中发生变化，请重新检查。")
             caution = (scope.conflicts or scope.missing or scope.retained_gaps
-                       or unavailable_prior or unavailable_dirs)
+                       or unavailable_prior or missing_prior or unavailable_dirs)
             item.update({
                 "status": "warning" if caution else "ready", "profileId": target.profile_id,
                 "covered": len(scope.covered), "keptNewer": len(scope.protected),
                 "continued": len(scope.previous), "manualReview": len(scope.conflicts),
+                "missingPrior": missing_prior, "retainedMissingDirs": len(retained_dirs - unavailable_dirs),
                 "retainedMissing": len(scope.retained_gaps),
                 "add": sum(name not in before for name in scope.changed),
                 "update": sum(name in before for name in scope.changed),
@@ -307,15 +380,16 @@ def switch_readiness(layout: ClaudeLayout, jobs, enabled: bool) -> dict:
             item.update(status="blocked", reason=str(error) if isinstance(error, SyncError) else "无法读取目标工作区。")
         rows.append(item)
     if (layout.active_account_id() != current or not jobs.ordinary_mode()
-            or source.index_hashes() != initial or jobs._exact_profile(current, None, source=True) != source):
+            or source.index_hashes() != initial or not source.same_code_workspace(jobs._exact_profile(current, None, source=True))):
         raise SyncError("登录账号、工作区或来源会话已变化，请重新检查。")
     return {
         "checkedAt": iso_now(), "enabled": enabled, "accountKey": f"{layout.claude_dir.name}/{current}",
         "profileId": source.profile_id, "sourceCount": len(initial), "available": len(usable),
+        "activeCount": active_missing + sum(not row.get("isArchived") for row in available_entries),
         "activeMissing": active_missing, "unlinked": len(missing), "priorCount": len(previous),
         "missingPrior": unavailable_prior, "projectCount": context["projectCount"],
         "memoryFiles": context["memoryFileCount"], "checkedFiles": len(versions),
         "globalGuide": context["globalMemoryPresent"], "sampled": left["sampledTranscripts"],
-        "missingProjectDirs": len(unavailable_dirs), "missingArchivedDirs": len(old_dirs - unavailable_dirs),
+        "missingProjectDirs": len(unavailable_dirs), "missingArchivedDirs": len(old_dirs),
         "destinations": rows,
     }

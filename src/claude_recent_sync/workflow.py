@@ -102,6 +102,8 @@ def session_view(path: Path | None, *, name: str) -> dict[str, Any] | None:
     completed_turns = data.get("completedTurns")
     if isinstance(completed_turns, str) and completed_turns.isdecimal() and len(completed_turns) < 16:
         completed_turns = int(completed_turns)
+    if type(completed_turns) is float and completed_turns.is_integer():
+        completed_turns = int(completed_turns)
     if type(completed_turns) is not int or completed_turns < 0:
         completed_turns = 0
     return {
@@ -592,7 +594,8 @@ class HistoryStore:
                "transcriptCount", "memoryFileCount", "memoryBytes", "all", "added", "updated",
                "deleted", "retained", "unchanged", "branchChanged", "targetAhead", "skipped", "sourceCovered",
                "sourceUnavailable", "keptNewer", "continuedBranches", "manualReview", "priorCount",
-               "priorUnavailable", "retainedMissing", "verifiedMemory", "sourceMemory"}
+               "priorUnavailable", "retainedMissing", "missingProjectDirs", "missingArchivedDirs",
+               "verifiedMemory", "sourceMemory"}
     FLAGS = {"automatic", "exactSame", "semanticSame", "globalMemoryPresent"}
     SUBFIELDS = {
         "source": ACCOUNT_FIELDS,
@@ -601,7 +604,7 @@ class HistoryStore:
         "context": ("projectCount", "transcriptCount", "memoryFileCount", "memoryBytes",
                     "globalMemoryPresent", "storage", "sourceCovered", "sourceUnavailable", "keptNewer",
                     "continuedBranches", "manualReview", "priorCount", "priorUnavailable", "retainedMissing",
-                    "verifiedMemory", "sourceMemory"),
+                    "missingProjectDirs", "missingArchivedDirs", "verifiedMemory", "sourceMemory"),
     }
 
     def __init__(self, path: Path | None = None) -> None:

@@ -299,8 +299,8 @@ class JobManager:
                 if check_enabled:
                     check_enabled()
                 if (self.layout.active_account_id() != target_value or not self.ordinary_mode()
-                        or self._exact_profile(source_value, source_profile, source=True) != source
-                        or self._exact_profile(target_value, target_profile, source=False) != target):
+                        or not source.same_code_workspace(self._exact_profile(source_value, source_profile, source=True))
+                        or not target.same_code_workspace(self._exact_profile(target_value, target_profile, source=False))):
                     raise SyncError("登录账号或工作区已变化，已停止自动同步。")
 
             def report(step, label, state, detail=None):
