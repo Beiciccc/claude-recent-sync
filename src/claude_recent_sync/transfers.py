@@ -16,6 +16,7 @@ from .bundles import (
 from .cli import ProfileRef, SyncError, doctor_profile, file_sha256, index_hashes, local_json_files, safe_load_json
 from .migration_plan import file_plan, inspect_files, plan_signature
 from .migration_writes import apply_import, atomic_copy, restore_import as restore_import
+from .project_paths import colliding_targets
 from .storage import remove_package
 from .workflow import detailed_plan, iso_now, profile_summary, retained_issues, run_sync_workflow, source_sessions, unresolved
 
@@ -154,6 +155,10 @@ class AccountTransfers:
         missing = [row["target"] for row in project_paths if not Path(row["target"]).is_dir()]
         if missing:
             raise MappingIssue("目标项目目录不存在，请先迁移项目文件或调整路径。", project_paths, missing, data)
+        occupied = colliding_targets(target_layout, project_paths)
+        if occupied:
+            raise MappingIssue("目标目录会与本机其他项目共用同一记忆目录。请映射到原项目或选择其他路径。",
+                               project_paths, occupied, data)
         # Materialize only for the duration of this request. Leaving a deterministic
         # cache behind would preserve private indexes even after removing a package.
         records = {item["path"]: item for item in data["files"] if item["path"].startswith("indexes/")}
@@ -389,6 +394,8 @@ class AccountTransfers:
             if not health["ok"] or context["missingTranscripts"] or context.get("invalidTranscripts"):
                 raise SyncError("目标会话与关联转录未通过检查，请核对项目路径和工作区。")
 
+        if colliding_targets(layout, paths):
+            raise SyncError("准备迁移期间出现项目路径冲突，请刷新并重新检查路径。")
         backup = None
         if initial["changed"] or inventory.mutations:
             emit("mirror", "备份并写入变更", "running")

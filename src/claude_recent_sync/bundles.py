@@ -30,6 +30,7 @@ from .cli import (
     inspect_transcript, read_session_index, valid_component,
 )
 from .shared_files import LINK_FIELDS
+from .project_paths import check_export_projects, record_transcript_project
 from .workflow import iso_now
 
 MAGIC = b"CRSYNC1\n"
@@ -279,6 +280,7 @@ def _linked_transcripts(layout, indexes, signatures):
                 reference(value, cwd)
 
     selected = set()
+    fallback_roots = {}
     while pending:
         sid = pending.popleft()
         path = transcript_index[sid]
@@ -290,13 +292,14 @@ def _linked_transcripts(layout, indexes, signatures):
             raise SyncError("来源会话的转录内容无效，请检查后再导出。")
         selected.add(path)
         key = relative.parts[0]
+        found_project = False
         # Older CLI versions stored subagent files at the project root. Follow
         # those links once even when the transcript graph contains cycles.
         with _source_stream(path, signatures[path]) as stream:
             for line in iter(lambda: stream.readline(MAX_TRANSCRIPT_LINE_BYTES + 1), b""):
                 if len(line) > MAX_TRANSCRIPT_LINE_BYTES:
                     raise SyncError("关联转录中的单条记录超过 32 MiB，无法导出。")
-                if key in cwd_by_root and not any(marker in line for marker in LINK_MARKERS):
+                if (found_project or b'"cwd"' not in line) and not any(marker in line for marker in LINK_MARKERS):
                     continue
                 try:
                     row = json.loads(line)
@@ -304,15 +307,20 @@ def _linked_transcripts(layout, indexes, signatures):
                     continue
                 if not isinstance(row, dict):
                     continue
-                if key not in cwd_by_root and _absolute(row.get("cwd")) and project_key(row["cwd"]) == key:
-                    cwd_by_root[key] = row["cwd"]
+                if not found_project and _absolute(row.get("cwd")) and project_key(row["cwd"]) == key:
+                    record_transcript_project(cwd_by_root, key, row["cwd"])
+                    found_project = True
                 for field in LINK_FIELDS:
                     reference(row.get(field), linked[sid])
                 tool_result = row.get("toolUseResult")
                 for agent in (row.get("agentId"), tool_result.get("agentId") if isinstance(tool_result, dict) else None):
                     if isinstance(agent, str):
                         reference(agent if agent.startswith("agent-") else "agent-" + agent, linked[sid])
-        cwd_by_root.setdefault(key, linked[sid])
+        fallback_roots.setdefault(key, linked[sid])
+    # A parent path is only a fallback for older records lacking a cwd. Do
+    # not let it override project metadata from another linked transcript.
+    for key, cwd in fallback_roots.items():
+        cwd_by_root.setdefault(key, cwd)
     return selected, cwd_by_root
 
 
@@ -372,6 +380,8 @@ def export_bundle(layout: ClaudeLayout, ref: ProfileRef, output: Path, password:
                    | {layout.projects_dir / path.relative_to(layout.projects_dir).parts[0] for path in selected})
     if any(root.name not in cwd_by_root for root in roots):
         raise SyncError("无法确定项目目录的原始路径。")
+    projects = {root.name: cwd_by_root[root.name] for root in roots}
+    check_export_projects(layout, projects)
     inputs = []
     memories = []
     for path, name in _bundle_inputs(layout, indexes, roots, selected, include_global):
@@ -426,6 +436,7 @@ def export_bundle(layout: ClaudeLayout, ref: ProfileRef, output: Path, password:
             tar.addfile(info, io.BytesIO(payload))
         # Check membership as well as individual signatures. A newly created
         # memory file must not silently disappear from a mirrored snapshot.
+        check_export_projects(layout, projects)
         fresh = _bundle_inputs(layout, ref.index_paths(), roots, selected, include_global)
         if any(before != after for before, after in zip_longest(inputs, fresh)):
             raise SyncError("来源文件列表在打包期间改变，请等待会话结束后重试。")
