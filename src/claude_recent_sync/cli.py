@@ -648,6 +648,7 @@ def _check_index(path: Path, expected: str | None) -> None:
 def _apply_indexes(
     source: ProfileRef, target: Path, backup: Path, incoming: dict[str, str], before: dict[str, str],
     after: dict[str, str], verify_target: Callable[[], None] | None,
+    before_commit: Callable[[], None] | None = None,
 ) -> None:
     # Stage on the target volume so replacing one index never exposes a partial file.
     writes = [name for name, digest in incoming.items() if before.get(name) != digest]
@@ -665,6 +666,8 @@ def _apply_indexes(
 
         if not source.session_dir.is_dir() or source.index_hashes() != incoming or index_hashes(target) != before:
             raise SyncError("来源或目标会话已改变，请刷新后重试。")
+        if before_commit:
+            before_commit()
         applied = []
         try:
             for name in writes + deletes:
@@ -747,6 +750,7 @@ def mirror_sessions(
     expected_source: dict[str, str] | None = None,
     expected_target: dict[str, str] | None = None,
     verify_target: Callable[[], None] | None = None,
+    before_commit: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     check_profile_path(layout, target)
     check_component(source.account_id)
@@ -779,7 +783,7 @@ def mirror_sessions(
             plan, expected_hashes=before,
         )
         after = incoming if delete else before | incoming
-        _apply_indexes(source, target.session_dir, backup_dir, incoming, before, after, verify_target)
+        _apply_indexes(source, target.session_dir, backup_dir, incoming, before, after, verify_target, before_commit)
         result.update({"backup": str(backup_dir), "targetCountAfter": len(after), "overallSame": after == incoming})
         return result
 

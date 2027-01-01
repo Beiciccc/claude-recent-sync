@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import urllib.parse
 import uuid
 import webbrowser
@@ -311,7 +312,7 @@ class JobManager:
                 check_target()
             result = run_sync_workflow(
                 self.layout, source, target, progress=report, settle_delay=settle_delay,
-                delete=not automatic, automatic=automatic,
+                delete=not automatic, automatic=automatic, switch_guard=check_target if automatic else None,
             )
             deployment = self.layout.claude_dir.name
             for key, ref in (("source", source), ("target", target)):
@@ -390,6 +391,10 @@ class JobManager:
 
 
 class AutoSyncWatcher:
+    # Desktop writes the login marker before initializing a new Code workspace.
+    POLL_SECONDS = 1.0
+    WORKSPACE_GRACE = 45.0
+
     def __init__(self, layout: ClaudeLayout, jobs: JobManager, settings: SettingsStore) -> None:
         self.layout = layout
         self.jobs = jobs
@@ -398,6 +403,7 @@ class AutoSyncWatcher:
         self.pending: tuple[str, str] | None = None
         self.baseline: str | None = None
         self.candidate: tuple[str, str | None] | None = None
+        self.candidate_since = 0.0
         self.auto_revision = settings.auto_revision
         self.thread = threading.Thread(target=self._run, name="account-switch-watcher", daemon=True)
 
@@ -456,6 +462,11 @@ class AutoSyncWatcher:
                     raise SyncError("换号期间有另一个任务，已跳过自动同步，请手动核对。")
                 if self.candidate != (current, marker):
                     self.candidate = (current, marker)
+                    self.candidate_since = time.monotonic()
+                    return
+                if (not self.layout.profile_ids_for_account(current)
+                        and time.monotonic() - self.candidate_since < self.WORKSPACE_GRACE):
+                    # Keep the confirmed source until the destination actually exists.
                     return
                 job_id = self.jobs.start_sync(source_value=self.baseline, target_value=current,
                                               automatic=True, check_enabled=self._check_enabled)
@@ -474,7 +485,7 @@ class AutoSyncWatcher:
             except (OSError, ValueError, RecursionError, SyncError):
                 # A login file may be unavailable while Claude replaces it.
                 self.baseline = self.candidate = None
-            self.stop_event.wait(3.0)
+            self.stop_event.wait(self.POLL_SECONDS)
 
 
 def _metadata_stamp(path: Path) -> tuple[int, ...] | None:

@@ -421,6 +421,7 @@ def run_sync_workflow(
     expected_source: dict[str, str] | None = None,
     expected_target: dict[str, str] | None = None,
     retained_missing: dict[str, str] | None = None,
+    switch_guard: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     def emit(step_id: str, label: str, state: str, detail: str | None = None) -> None:
         if progress:
@@ -428,6 +429,13 @@ def run_sync_workflow(
 
     if source.session_dir.resolve() == target.session_dir.resolve():
         raise SyncError("请选择不同的来源和目标工作区。")
+
+    if automatic:
+        from .continuity import automatic_merge
+        if delete or retained_missing is not None:
+            raise SyncError("自动同步只允许保留目标的合并，失联入口须由程序现场核对。")
+        return automatic_merge(layout, source, target, expected_source=expected_source, expected_target=expected_target,
+                               emit=emit, settle_delay=settle_delay, guard=switch_guard)
 
     started_at = iso_now()
     emit("scan", "扫描会话索引", "running", None)
@@ -442,16 +450,13 @@ def run_sync_workflow(
         raise SyncError("来源工作区没有会话，已停止同步。")
     initial_detail = detailed_plan(source, target, delete=delete)
     initial_plan = compute_plan(source, target, delete=delete)
-    # Only an explicit local merge can acknowledge a previously shown unlinked entry.
-    allowed = {} if automatic or delete else (retained_missing or {})
+    allowed = {} if delete else (retained_missing or {})
     if not delete:
         existing = doctor_profile(layout, target)
         retained = retained_issues(initial_detail, existing)
         missing = unresolved(existing)
         if retained != allowed.keys() or any(missing.get(name) != allowed[name] for name in retained):
             raise SyncError("要保留的目标会话存在异常。请先检查目标工作区的索引和转录。")
-    if automatic and initial_detail["counts"]["targetAhead"]:
-        raise SyncError("目标已有更新的会话进度，已暂停本次自动同步。请在账号同步页手动核对。")
     emit("scan", "扫描会话索引", "completed", f"发现 {initial_plan.source_count} 个会话")
 
     emit("conflicts", "检查运行中的会话分支", "running", None)
@@ -585,14 +590,17 @@ class HistoryStore:
     ACCOUNT_FIELDS = ("accountId", "profileId", "account_id", "profile_id", "accountKey", "deployment")
     NUMBERS = {"size", "sourceCount", "targetCountBefore", "targetCountAfter", "projectCount",
                "transcriptCount", "memoryFileCount", "memoryBytes", "all", "added", "updated",
-               "deleted", "retained", "unchanged", "branchChanged", "targetAhead"}
+               "deleted", "retained", "unchanged", "branchChanged", "targetAhead", "skipped", "sourceCovered",
+               "sourceUnavailable", "keptNewer", "continuedBranches", "manualReview", "priorCount",
+               "priorUnavailable", "retainedMissing"}
     FLAGS = {"automatic", "exactSame", "semanticSame", "globalMemoryPresent"}
     SUBFIELDS = {
         "source": ACCOUNT_FIELDS,
         "target": ACCOUNT_FIELDS,
-        "counts": ("all", "added", "updated", "deleted", "retained", "unchanged", "branchChanged", "targetAhead"),
+        "counts": ("all", "added", "updated", "deleted", "retained", "unchanged", "branchChanged", "targetAhead", "skipped"),
         "context": ("projectCount", "transcriptCount", "memoryFileCount", "memoryBytes",
-                    "globalMemoryPresent", "storage"),
+                    "globalMemoryPresent", "storage", "sourceCovered", "sourceUnavailable", "keptNewer",
+                    "continuedBranches", "manualReview", "priorCount", "priorUnavailable", "retainedMissing"),
     }
 
     def __init__(self, path: Path | None = None) -> None:
