@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.5.2
+
+- **保护往返换号的历史**　核对双边的完整分支 ID 和项目路径。保留目标较新进度，跳过正在运行的目标更新，检测延迟复查期间的回退、截短和替换。
+- **说明哪些记录可用**　换号自检区分未归档会话、全部转录和旧分支。提示缺失的工作目录、只有 API 报错的记录和目标原有的异常。检查过全部记录的转录若只有元数据，或显式的会话标识均不匹配，将跳过自动合并。
+- **隔离演练**　新增 `scripts/check_code_resume.py`，使用合成消息和本机测试服务，在不切换真实账号的情况下检查 A → B → A 续聊、项目记忆和项目隔离。
+
+Automatic transfers now preserve both sides’ branch links and project paths and detect regressing progress. The switch check distinguishes active sessions, unavailable directories and failed requests. A macOS smoke test can exercise the installed Code client with a disposable workspace and a local test service. Existing backup and migration formats remain compatible.
+
 ## 0.5.1
 
 - **换号自检**　从当前普通模式账号出发，只读检查各目标工作区可接续的会话、旧分支和共享记忆。

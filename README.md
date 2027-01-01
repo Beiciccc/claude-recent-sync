@@ -4,7 +4,7 @@
 [![Python 3.9+](https://img.shields.io/badge/Python-3.9%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-d97757.svg)](LICENSE)
 
-[简体中文](docs/README.zh-CN.md) · [Changes in 0.5.1](CHANGELOG.md)
+[简体中文](docs/README.zh-CN.md) · [Changes in 0.5.2](CHANGELOG.md)
 
 Move **Claude Desktop Code** sessions between local accounts or continue selected projects on another Mac. Preview the destination before writing, inspect branch changes and restore from a backup if needed.
 
@@ -23,7 +23,7 @@ Move **Claude Desktop Code** sessions between local accounts or continue selecte
 | Move to a different Mac | **导出来源账号** (Export) and **导入迁移包** (Import) | Opening the package prepares a preview. Confirm the transfer to write it |
 | Undo an operation | **运行记录 → 本机备份 → 恢复** (History → Backups → Restore) | Compare with the saved snapshot, back up current state and apply the restore |
 
-The tool matches entries by index ID. Two sessions can have the same title and remain separate. For a matching ID, the source entry wins. **Search and filters in the comparison only change the view.** Use the source session picker to restrict a transfer.
+The tool matches entries by index ID. Two sessions can have the same title and remain separate. During manual transfers the source wins for a matching ID. Automatic switches protect newer progress and branch history. **Search and filters in the comparison only change the view.** Use the source session picker to restrict a transfer.
 
 ## Install or upgrade
 
@@ -38,7 +38,7 @@ open "$HOME/Applications/Claude Recent Sync.app"
 
 The app opens the [local dashboard](http://127.0.0.1:47631) in a browser. The installer stages the application on the destination volume, verifies its assets and ad-hoc signature, and then replaces a recognized installation. To select a Python interpreter, use `PYTHON_BIN=/path/to/python3 ./scripts/install-macos-app.sh`.
 
-To upgrade an existing checkout, finish any active tasks, run `git pull --ff-only` and run the installer again. If the launcher detects an earlier service still running, sign out of macOS and sign back in, then open the app. Reload any old browser tabs and check for **v0.5.1** in the sidebar.
+To upgrade an existing checkout, finish any active tasks, run `git pull --ff-only` and run the installer again. If the launcher detects an earlier service still running, sign out of macOS and sign back in, then open the app. Reload any old browser tabs and check for **v0.5.2** in the sidebar.
 
 ## Transfer on one Mac
 
@@ -66,12 +66,16 @@ The app reads exact account UUID and email pairs from local CLI metadata and kno
 
 Click **换号自检** on the sync page. This read-only check uses the currently signed-in ordinary account, independently of the manual picker. It estimates coverage for each local destination, shows unavailable entries and prior branches, and checks shared memory. It works with automatic merging turned off.
 
+The check separates unarchived sessions from all local entries. An entry can point to a valid transcript even if the project folder is gone or all assistant responses were API errors. Look for the corresponding notes and check the project path before continuing.
+
 ![A read-only account switch check using sample accounts](docs/switch-check.png)
 
 1. Enable automatic merging under **设置**. Launch at login starts the background service and is a separate option. Both are off by default for a new installation.
 2. Finish ongoing work. Leave the service running when you switch Claude Desktop logins. It requires two consistent observations of the destination. If a new account has no workspace yet, open Code while the watcher waits for up to 45 seconds.
 3. Check **运行记录** for the outcome. Automatic merges retain target-only entries and protect newer progress on the same transcript. A newer continuation can satisfy an older entry when it explicitly lists that earlier branch. Unavailable source entries, existing unlinked targets and unresolved branches are reported separately. Independent eligible entries can still move.
 4. Reopen the existing Code session for conversation history. A fresh session in the same project can use shared project memory without inheriting the earlier conversation.
+
+Before changing an entry, the watcher checks that the chosen index preserves all known branch IDs from both sides and refers to the same working directory. A conflicting project, incomplete chain or busy target stays in place. A later read-only check detects a rollback of progress, file replacement or truncation. When a large transcript grows, the check samples the start and previous end. It cannot rule out edits to every intervening record. Run **完整检查** before switching for a full structural check of the main transcripts.
 
 The service stops automatic writes for ambiguous workspaces, corrupt records, an unusable source or an intervening login change. On restart it establishes a fresh baseline and does not replay an offline switch. Memory verification compares the associated shared memory files and an existing global `CLAUDE.md` on the same Mac. It does not transfer credentials, running processes or unsaved state.
 
