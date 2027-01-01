@@ -67,7 +67,7 @@ class SettingsStore:
             "autoSync": value.get("autoSync") is True,
             "launchAtLogin": launch_agent_path().exists(),
             **{key: value.get(key) if isinstance(value.get(key), str) else None
-               for key in ("lastActiveAccountId", "lastAutoSyncAt", "lastAutoError")},
+               for key in ("lastActiveAccountId", "lastAutoSyncAt", "lastAutoError", "lastAutoWarning")},
         }
 
     def update(self, values: dict[str, Any]) -> dict[str, Any]:
@@ -404,6 +404,8 @@ class AutoSyncWatcher:
         self.baseline: str | None = None
         self.candidate: tuple[str, str | None] | None = None
         self.candidate_since = 0.0
+        self.settling_login: str | None = None
+        self.interrupted = False
         self.auto_revision = settings.auto_revision
         self.thread = threading.Thread(target=self._run, name="account-switch-watcher", daemon=True)
 
@@ -422,17 +424,40 @@ class AutoSyncWatcher:
         if self.pending:
             job_id, target = self.pending
             job = self.jobs.get(job_id)
+            current = self.layout.active_account_id()
+            if not self.jobs.ordinary_mode():
+                self.interrupted = True
             if job and job["status"] in {"queued", "running"}:
+                # A second switch during the read-only settle window can be
+                # verified again after this job. Never queue a chain of logins.
+                if self.jobs._valid_id(current) and current != target:
+                    settled = any(row["id"] == "settle" for row in job["steps"])
+                    if not settled or self.settling_login not in (None, current):
+                        self.interrupted = True
+                    self.settling_login = current
+                elif current == target:
+                    self.settling_login = None
                 return
-            values: dict[str, Any] = {"lastActiveAccountId": target}
+            values: dict[str, Any] = {"lastActiveAccountId": target, "lastAutoWarning": None}
+            self.baseline = None
             if job and job["status"] in {"success", "warning"}:
+                result = job.get("result") or {}
                 values.update({"lastAutoSyncAt": job.get("completedAt") or iso_now(),
+                               "lastAutoWarning": result.get("warning"),
                                "lastAutoError": job.get("historyError")})
+                last = self.jobs.latest(summary=True) or {}
+                if (not self.interrupted and last.get("id") == job_id
+                        and self.settling_login in (None, current)
+                        and not (result.get("context") or {}).get("manualReview")):
+                    self.baseline = target
+                elif current and current != target:
+                    values["lastAutoError"] = "换号期间登录或工作区再次变化，后续账号未自动写入。请手动核对。"
             else:
                 values["lastAutoError"] = (job or {}).get("error") or "自动同步失败，请手动核对账号。"
             self.settings.update(values)
             self.pending = None
-            self.baseline = None  # Do not chain a second switch observed during a write.
+            self.settling_login = None
+            self.interrupted = False
 
         with self.settings.store.lock:
             settings = self.settings.get()
@@ -473,7 +498,7 @@ class AutoSyncWatcher:
         except SyncError as exc:
             self.candidate = None
             self.baseline = current
-            self.settings.update({"lastActiveAccountId": current, "lastAutoError": str(exc)})
+            self.settings.update({"lastActiveAccountId": current, "lastAutoError": str(exc), "lastAutoWarning": None})
             return
         self.candidate = None
         self.pending = (job_id, current)
@@ -485,6 +510,8 @@ class AutoSyncWatcher:
             except (OSError, ValueError, RecursionError, SyncError):
                 # A login file may be unavailable while Claude replaces it.
                 self.baseline = self.candidate = None
+                if self.pending:
+                    self.interrupted = True
             self.stop_event.wait(self.POLL_SECONDS)
 
 
@@ -801,6 +828,11 @@ class AppRequestHandler(BaseHTTPRequestHandler):
             return
         if path == "/api/activity":
             self.send_json(self.context.activity())
+            return
+        if path == "/api/switch-check":
+            from .continuity import switch_readiness
+            self.send_json(switch_readiness(self.context.layout, self.context.jobs,
+                                            self.context.settings.get()["autoSync"]))
             return
         if path == "/api/state":
             try:

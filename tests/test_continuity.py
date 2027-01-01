@@ -27,9 +27,9 @@ class ContinuityTests(unittest.TestCase):
         self.other = self.dst.session_dir / "local_other.json"
         self.marker = self.f.layout.claude_dir / "cowork-enabled-cli-ops.json"
         self.project = self.f.memory.parent
-        self.processes = patch("claude_recent_sync.workflow.target_backend_processes", return_value=[])
-        self.processes.start()
-        self.addCleanup(self.processes.stop)
+        mock_processes = patch("claude_recent_sync.workflow.target_backend_processes", return_value=[])
+        self.processes = mock_processes.start()
+        self.addCleanup(mock_processes.stop)
 
     @staticmethod
     def update(path, **kwargs):
@@ -215,3 +215,87 @@ class ContinuityTests(unittest.TestCase):
         job = self.wait(watcher.pending[0])
         self.assertEqual(job["status"], "success", job.get("error"))
         self.assertEqual(index_hashes(fresh.session_dir), index_hashes(self.src.session_dir))
+
+    def test_integrity_checks_include_memory_and_global_instructions_without_copying(self):
+        primary = self.f.memory / "MEMORY.md"
+        global_guide = self.f.home / ".claude/CLAUDE.md"
+        original = {p: (p.stat().st_ino, p.read_bytes()) for p in (primary, global_guide)}
+        job = self.start()
+        self.assertEqual(job["status"], "success")
+        self.assertEqual(job["result"]["context"]["verifiedMemory"], 2)
+        self.assertEqual(self.app.history.list()[0]["context"]["sourceMemory"], 2)
+        self.assertEqual(original, {p: (p.stat().st_ino, p.read_bytes()) for p in (primary, global_guide)})
+        self.assertNotIn("MEMORY.md", self.app.history.path.read_text())
+
+    def test_new_memory_content_survives_delay_with_a_warning(self):
+        primary = self.f.memory / "MEMORY.md"
+
+        def intervene(step, label, state, detail):
+            if step == "settle" and state == "running":
+                write(primary, "Updated by Claude")
+        result = self.auto(progress=intervene)
+        self.assertEqual(primary.read_text().strip(), "Updated by Claude")
+        self.assertEqual(result["status"], "warning")
+        self.assertEqual(result["context"]["verifiedMemory"], 1)
+        self.assertIn("共享记忆", result["warning"])
+
+    def test_busy_branch_is_held_while_other_entries_move(self):
+        self.f.index(self.dst, "main", "running", "Busy", 4)
+        self.update(self.original, priorCliSessionIds=["running"])
+        self.f.index(self.src, "another", "another-id", "Unaffected", 4)
+        self.processes.side_effect = lambda target, ids: [{"resumeId": "running"}] if "running" in ids else []
+        result = self.auto()
+        self.assertEqual(result["status"], "warning")
+        self.assertEqual(result["context"]["manualReview"], 1)
+        self.assertEqual(json.loads(self.landing.read_text())["cliSessionId"], "running")
+        self.assertTrue((self.dst.session_dir / "local_another.json").exists())
+
+    def test_a_new_switch_after_a_verified_write_is_reconfirmed_not_lost(self):
+        watcher = self.app.watcher
+        self.app.settings.update({"autoSync": True})
+        third = self.app.layout.profile_ref("account-c", "team-c")
+        third.session_dir.mkdir(parents=True)
+        # Simulate the already verified B stage of A -> B -> C.
+        job_id = self.app.jobs.start_task("sync", lambda _: {"status": "success"})
+        self.wait(job_id)
+        watcher.pending = (job_id, "account-b")
+        watcher.auto_revision = self.app.settings.auto_revision
+        watcher.settling_login = "account-c"
+        write(self.marker, {"ownerAccountId": "account-c"})
+        watcher._tick()
+        self.assertFalse(watcher.pending)
+        self.assertEqual(watcher.baseline, "account-b")
+        self.assertEqual(watcher.candidate[0], "account-c")
+        with patch("claude_recent_sync.server.run_sync_workflow", return_value={"status": "success"}) as merge:
+            watcher._tick()
+            self.wait(watcher.pending[0])
+            self.assertEqual(merge.call_args.args[1].account_id, "account-b")
+            self.assertEqual(merge.call_args.args[2].account_id, "account-c")
+
+    def test_intervening_manual_action_never_chains_a_followup(self):
+        watcher = self.app.watcher
+        self.app.settings.update({"autoSync": True})
+        job_id = self.app.jobs.start_task("sync", lambda _: {"status": "warning", "warning": "old entry"})
+        self.wait(job_id)
+        self.wait(self.app.jobs.start_task("restore", lambda _: {"status": "success"}))
+        watcher.pending = (job_id, "account-b")
+        watcher.auto_revision = self.app.settings.auto_revision
+        write(self.marker, {"ownerAccountId": "account-a"})
+        watcher._tick()
+        watcher._tick()
+        self.assertFalse(watcher.pending)
+        self.assertIsNone(watcher.candidate)
+        self.assertIn("后续账号", self.app.settings.get()["lastAutoError"])
+
+    def test_late_workspace_times_out_safely(self):
+        self.app.settings.update({"autoSync": True})
+        watcher = self.app.watcher
+        watcher._tick()
+        write(self.marker, {"ownerAccountId": "not-created"})
+        watcher._tick()
+        watcher.candidate_since -= watcher.WORKSPACE_GRACE + 1
+        watcher._tick()
+        self.assertEqual(self.wait(watcher.pending[0])["status"], "failed")
+        watcher._tick()
+        self.assertTrue(self.app.settings.get()["lastAutoError"])
+        self.assertFalse((self.app.layout.code_sessions_dir / "not-created").exists())
