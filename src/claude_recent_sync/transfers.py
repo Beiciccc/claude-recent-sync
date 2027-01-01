@@ -16,7 +16,7 @@ from .bundles import GLOBAL_NAMES, PathMapping, materialize_file, private_dir, r
 from .cli import ProfileRef, SyncError, file_sha256, local_json_files, safe_load_json
 from .workflow import (
     detailed_plan, iso_now, profile_summary, run_sync_workflow,
-    stale_resume_ids, stop_target_backends, target_backend_processes,
+    require_idle_branches, stale_resume_ids,
 )
 
 
@@ -369,8 +369,8 @@ class AccountTransfers:
             (backup / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=True, indent=2))
             emit("backup", "备份目标账号", "completed")
             emit("conflicts", "检查旧会话后台", "running")
-            stopped = stop_target_backends(target_backend_processes(target, stale_resume_ids(initial)))
-            emit("conflicts", "检查旧会话后台", "completed", f"已结束 {len(stopped)} 个旧后台")
+            require_idle_branches(target, stale_resume_ids(initial))
+            emit("conflicts", "检查旧会话后台", "completed", "没有需要关闭的旧分支")
             emit("mirror", "写入上下文与记忆", "running")
             try:
                 for row in mutations:
@@ -415,7 +415,7 @@ class AccountTransfers:
                     "source": {"accountId": source.account_id, "profileId": source.profile_id},
                     "target": {"accountId": target.account_id, "profileId": target.profile_id},
                     "targetCountAfter": len(local_json_files(target.session_dir)), "backup": str(backup),
-                    "exactSame": True, "semanticSame": True, "stoppedBackends": stopped,
+                    "exactSame": True, "semanticSame": True, "stoppedBackends": [],
                     "targetHealth": {"missingTranscripts": [], "invalidIndexes": [], "ok": True}}
         finally:
             shutil.rmtree(stage, ignore_errors=True)
@@ -450,7 +450,8 @@ def restore_import(backup: Path, layout, create_safety_backup=True):
         sid = (safe_load_json(p) or {}).get("cliSessionId")
         if isinstance(sid, str) and sid not in expected_ids:
             current_ids.add(sid)
-    stop_target_backends(target_backend_processes(target_ref, current_ids))
+    if create_safety_backup:
+        require_idle_branches(target_ref, current_ids)
     safety = None
     if create_safety_backup:
         safety = private_dir(layout.backup_root / (time.strftime("%Y%m%dT%H%M%S") + "-restore-" + uuid.uuid4().hex[:8]))

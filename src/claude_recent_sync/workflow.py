@@ -1,9 +1,7 @@
 from __future__ import annotations
 
 import json
-import os
 import re
-import signal
 import subprocess
 import threading
 import time
@@ -219,10 +217,18 @@ def stale_resume_ids(plan: dict[str, Any]) -> set[str]:
         target_id = (item.get("target") or {}).get("cliSessionId")
         if isinstance(target_id, str) and target_id and target_id != source_id:
             stale.add(target_id)
+    # A branch may also be referenced by another index that survives the operation.
+    for item in plan["sessions"]:
+        surviving = item.get("target") if item["kind"] == "retained" else item.get("source")
+        branch = (surviving or {}).get("cliSessionId")
+        if isinstance(branch, str):
+            stale.discard(branch)
     return stale
 
 
 def target_backend_processes(target: ProfileRef, resume_ids: set[str] | None = None) -> list[dict[str, Any]]:
+    if resume_ids is not None and not resume_ids:
+        return []
     try:
         output = subprocess.check_output(
             ["ps", "-Ao", "pid=,ppid=,comm="],
@@ -269,37 +275,17 @@ def target_backend_processes(target: ProfileRef, resume_ids: set[str] | None = N
     return matches
 
 
-def stop_target_backends(processes: list[dict[str, Any]], *, timeout: float = 2.0) -> list[dict[str, Any]]:
-    if not processes:
-        return []
-    pids = {int(item["pid"]) for item in processes}
-    parent_ids = {int(item["ppid"]) for item in processes}
-    ordered = sorted(processes, key=lambda item: (int(item["pid"]) in parent_ids, int(item["pid"])))
-    stopped: list[dict[str, Any]] = []
-    for item in ordered:
-        try:
-            os.kill(int(item["pid"]), signal.SIGTERM)
-            stopped.append(item)
-        except ProcessLookupError:
-            stopped.append(item | {"alreadyStopped": True})
-        except PermissionError as exc:
-            raise SyncError(f"Cannot stop stale Claude backend process {item['pid']}: {exc}") from exc
+def require_idle_branches(target: ProfileRef, resume_ids: set[str]) -> None:
+    """Leave active Claude work alone, including during automatic transfers."""
+    conflicts = target_backend_processes(target, resume_ids)
+    if conflicts:
+        raise SyncError(f"目标仍有 {len(conflicts)} 个相关会话在运行。请先保存工作并关闭相关会话，再刷新比较。")
 
-    deadline = time.monotonic() + timeout
-    remaining = set(pids)
-    while remaining and time.monotonic() < deadline:
-        for pid in list(remaining):
-            try:
-                os.kill(pid, 0)
-            except ProcessLookupError:
-                remaining.remove(pid)
-            except PermissionError:
-                remaining.remove(pid)
-        if remaining:
-            time.sleep(0.05)
-    if remaining:
-        raise SyncError("旧会话后台尚未退出，请退出 Claude 后重试。")
-    return stopped
+
+def health_error(label: str, health: dict[str, Any]) -> str:
+    return (f"{label}检查未通过：{len(health['invalidIndexes'])} 个无效索引，"
+            f"{len(health['missingTranscripts'])} 份转录缺失，"
+            f"{len(health.get('invalidTranscripts', []))} 份转录异常。")
 
 
 def semantic_plan_same(plan: dict[str, Any]) -> bool:
@@ -327,37 +313,28 @@ def run_sync_workflow(
     *,
     progress: ProgressCallback | None = None,
     settle_delay: float = 5.0,
-    retry_count: int = 1,
 ) -> dict[str, Any]:
     def emit(step_id: str, label: str, state: str, detail: str | None = None) -> None:
         if progress:
             progress(step_id, label, state, detail)
 
     if source.session_dir.resolve() == target.session_dir.resolve():
-        raise SyncError("Source and target profiles must be different.")
+        raise SyncError("请选择不同的来源和目标工作区。")
 
     started_at = iso_now()
     emit("scan", "扫描会话索引", "running", None)
     source_health = doctor_profile(layout, source)
     if not source_health["ok"]:
-        raise SyncError(
-            "Source validation failed: "
-            f"{len(source_health['invalidIndexes'])} invalid indexes, "
-            f"{len(source_health['missingTranscripts'])} missing transcripts."
-        )
+        raise SyncError(health_error("来源", source_health))
+    if not source_health["indexCount"]:
+        raise SyncError("来源工作区没有会话，已停止同步。")
     initial_detail = detailed_plan(source, target)
     initial_plan = compute_plan(source, target)
     emit("scan", "扫描会话索引", "completed", f"发现 {initial_plan.source_count} 个会话")
 
     emit("conflicts", "检查运行中的会话分支", "running", None)
-    conflicts = target_backend_processes(target, stale_resume_ids(initial_detail))
-    stopped = stop_target_backends(conflicts)
-    emit(
-        "conflicts",
-        "检查运行中的会话分支",
-        "completed",
-        f"已结束 {len(stopped)} 个旧后台" if stopped else "未发现旧分支后台",
-    )
+    require_idle_branches(target, stale_resume_ids(initial_detail))
+    emit("conflicts", "检查运行中的会话分支", "completed", "没有需要关闭的旧分支")
 
     emit("mirror", "备份并镜像", "running", None)
     if initial_plan.changed:
@@ -373,56 +350,25 @@ def run_sync_workflow(
         mirror_result = no_op_mirror_result(initial_plan)
     emit("mirror", "备份并镜像", "completed", f"目标已有 {mirror_result['targetCountAfter']} 个会话")
 
-    emit("validate", "验证完整对话记录", "running", None)
+    emit("validate", "检查会话关联", "running", None)
     target_health = doctor_profile(layout, target)
-    immediate_plan = detailed_plan(source, target)
     if not target_health["ok"]:
-        raise SyncError(
-            "Target validation failed: "
-            f"{len(target_health['invalidIndexes'])} invalid indexes, "
-            f"{len(target_health['missingTranscripts'])} missing transcripts."
-        )
-    if immediate_plan["changed"]:
-        raise SyncError("Immediate verification failed: target does not match source.")
-    emit("validate", "验证完整对话记录", "completed", "全部会话引用有效")
+        raise SyncError(health_error("目标", target_health))
+    if compute_plan(source, target).changed:
+        raise SyncError("写入后会话列表已变化，请刷新比较。")
+    emit("validate", "检查会话关联", "completed", "会话索引与转录关联有效")
 
-    attempts: list[dict[str, Any]] = []
-    final_plan = immediate_plan
-    emit("settle", "等待 Claude Desktop 稳定", "running", f"{settle_delay:g} 秒延迟复查")
+    # A delayed check must never turn a no-op into a write or reapply an old
+    # decision to a newly created session. Only a new preview can authorize that.
+    emit("settle", "等待 Claude Desktop 稳定", "running", f"{settle_delay:g} 秒后只读复查")
     if settle_delay > 0:
         time.sleep(settle_delay)
     final_plan = detailed_plan(source, target)
-
-    for attempt in range(retry_count):
-        if not final_plan["changed"]:
-            break
-        retry_conflicts = target_backend_processes(target, stale_resume_ids(final_plan))
-        retry_stopped = stop_target_backends(retry_conflicts)
-        retry_result = mirror_sessions(
-            layout,
-            source,
-            target,
-            dry_run=False,
-            delete=True,
-            allow_empty_source=False,
-        )
-        stopped.extend(retry_stopped)
-        attempts.append(
-            {
-                "attempt": attempt + 1,
-                "stoppedBackends": retry_stopped,
-                "backup": retry_result.get("backup"),
-            }
-        )
-        if not mirror_result.get("backup") and retry_result.get("backup"):
-            mirror_result["backup"] = retry_result["backup"]
-        if settle_delay > 0:
-            time.sleep(settle_delay)
-        final_plan = detailed_plan(source, target)
-
     exact_same = not final_plan["changed"]
     semantic_same = semantic_plan_same(final_plan)
     final_health = doctor_profile(layout, target)
+    if not final_health["ok"]:
+        raise SyncError(health_error("延迟复查", final_health))
     if exact_same:
         settle_detail = "延迟复查无差异"
     elif semantic_same:
@@ -452,8 +398,8 @@ def run_sync_workflow(
         "targetCountBefore": initial_plan.target_count,
         "targetCountAfter": len(local_json_files(target.session_dir)),
         "backup": mirror_result.get("backup"),
-        "stoppedBackends": stopped,
-        "retryAttempts": attempts,
+        "stoppedBackends": [],
+        "retryAttempts": [],
         "sourceHealth": source_health,
         "targetHealth": final_health,
         "exactSame": exact_same,
@@ -461,7 +407,7 @@ def run_sync_workflow(
         "remainingPlan": final_plan,
     }
     if not semantic_same:
-        raise SyncError("Delayed verification failed: conversation branches no longer match the source.")
+        raise SyncError("延迟复查发现新的会话差异。已保留最新记录，请刷新比较后决定是否再次同步。")
     return result
 
 
@@ -582,8 +528,7 @@ def restore_backup_workflow(
     if not source_health["ok"]:
         raise SyncError("Backup transcript validation failed.")
     plan_detail = detailed_plan(source, target)
-    conflicts = target_backend_processes(target, stale_resume_ids(plan_detail))
-    stopped = stop_target_backends(conflicts)
+    require_idle_branches(target, stale_resume_ids(plan_detail))
     emit("mirror", "恢复备份", "running", None)
     result = mirror_sessions(
         layout,
@@ -609,7 +554,7 @@ def restore_backup_workflow(
         "counts": plan_detail["counts"],
         "targetCountAfter": result["targetCountAfter"],
         "backup": result.get("backup"),
-        "stoppedBackends": stopped,
+        "stoppedBackends": [],
         "targetHealth": health,
         "exactSame": True,
         "semanticSame": True,
