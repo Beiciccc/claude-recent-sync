@@ -102,3 +102,12 @@ test("package files use declared categories, even under projects, and keep file 
   assert.equal(lookup(index, { category: "artifact" }).counts.added, 1);
   assert.deepEqual(lookup(index, { sort: "size" }).rows, [artifact, history, transcript]);
 });
+
+test("the same activity timestamp in seconds and milliseconds is not flagged as a visible change", () => {
+  const lastActivityAtIso = "2026-03-01T00:00:00Z";
+  const result = sessionFields({
+    source: { lastActivityAtIso, lastActivityAt: 1772323200 },
+    target: { lastActivityAtIso, lastActivityAt: 1772323200000 },
+  });
+  assert.equal(result.find((row) => row.key === "lastActivityAt").changed, false);
+});

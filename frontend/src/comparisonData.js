@@ -103,7 +103,8 @@ export function sessionFields(row) {
   return fields.flatMap(([key, label]) => {
     if (source?.[key] == null && target?.[key] == null) return [];
     if (key === "originCwd" && [source, target].every((side) => !side || side.originCwd === side.cwd)) return [];
-    const changed = Boolean(source && target && (row.fieldChanges?.includes(key) || source[key] !== target[key]));
+    const value = (entry) => entry[key + "Iso"] || entry[key];
+    const changed = Boolean(source && target && (row.fieldChanges?.includes(key) || value(source) !== value(target)));
     return [{ key, label, changed }];
   });
 }

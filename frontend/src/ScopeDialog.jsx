@@ -15,8 +15,8 @@ const issues = {
 export default function ScopeDialog({ snapshot, onClose, onApply }) {
   const { sourceSessions: sessions, selectedIndexes } = snapshot;
   const rows = useMemo(() => scopeRows(sessions), [sessions]);
-  const newer = useMemo(() => new Set(snapshot.plan.sessions.filter((entry) => entry.targetAhead)
-    .map((entry) => entry.indexName)), [snapshot.plan]);
+  const newer = useMemo(() => new Set(sessions.filter((entry) => entry.targetAhead)
+    .map((entry) => entry.indexName)), [sessions]);
   const newerRows = rows.filter((row) => newer.has(row.indexName));
   const projects = useMemo(() => [...new Set(rows.map((row) => row.cwd).filter(Boolean))]
     .sort((a, b) => a.localeCompare(b, "zh-CN")), [rows]);

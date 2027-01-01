@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import subprocess
@@ -56,10 +57,29 @@ def iso_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def timestamp_to_iso(value: Any) -> str | None:
-    if not isinstance(value, (int, float)):
+def timestamp_seconds(value: Any) -> float | None:
+    """Normalize numeric seconds, JavaScript milliseconds and older ISO fields."""
+    try:
+        if isinstance(value, str):
+            value = value.strip()
+            try:
+                value = float(value)
+            except ValueError:
+                stamp = datetime.fromisoformat(value.removesuffix("Z") + ("+00:00" if value.endswith("Z") else ""))
+                if stamp.tzinfo is None:
+                    stamp = stamp.replace(tzinfo=timezone.utc)
+                return stamp.timestamp()
+        if type(value) not in (int, float) or not math.isfinite(value):
+            return None
+        return value / 1000 if abs(value) > 10_000_000_000 else float(value)
+    except (OSError, OverflowError, ValueError):
         return None
-    seconds = value / 1000 if value > 10_000_000_000 else value
+
+
+def timestamp_to_iso(value: Any) -> str | None:
+    seconds = timestamp_seconds(value)
+    if seconds is None:
+        return None
     try:
         return datetime.fromtimestamp(seconds, timezone.utc).isoformat()
     except (OSError, OverflowError, ValueError):
@@ -80,7 +100,9 @@ def session_view(path: Path | None, *, name: str) -> dict[str, Any] | None:
     if not isinstance(title, str) or not title.strip():
         title = "Untitled session"
     completed_turns = data.get("completedTurns")
-    if not isinstance(completed_turns, int):
+    if isinstance(completed_turns, str) and completed_turns.isdecimal() and len(completed_turns) < 16:
+        completed_turns = int(completed_turns)
+    if type(completed_turns) is not int or completed_turns < 0:
         completed_turns = 0
     return {
         "indexName": name,
@@ -105,19 +127,19 @@ def session_view(path: Path | None, *, name: str) -> dict[str, Any] | None:
 def session_field_changes(source: dict[str, Any] | None, target: dict[str, Any] | None) -> list[str]:
     if source is None or target is None:
         return []
-    return [field for field in SESSION_COMPARE_FIELDS if source.get(field) != target.get(field)]
+    return [field for field in SESSION_COMPARE_FIELDS if source.get(field) != target.get(field)
+            and not (field == "lastActivityAt" and source.get("lastActivityAtIso")
+                     and source["lastActivityAtIso"] == target.get("lastActivityAtIso"))]
 
 
 def target_ahead(source: dict | None, target: dict | None) -> bool:
     if not source or not target:
         return False
-    for key in ("completedTurns", "lastActivityAt"):
-        left = source.get(key)
-        right = target.get(key)
-        if isinstance(right, (float, int)) and right > 0 and (
-                not isinstance(left, (float, int)) or right > left):
-            return True
-    return False
+    if (target.get("completedTurns") or 0) > (source.get("completedTurns") or 0):
+        return True
+    left = timestamp_seconds(source.get("lastActivityAt", source.get("lastActivityAtIso")))
+    right = timestamp_seconds(target.get("lastActivityAt", target.get("lastActivityAtIso")))
+    return right is not None and right > 0 and (left is None or right > left)
 
 
 def retained_issues(plan: dict, health: dict) -> set[str]:
@@ -177,14 +199,8 @@ def detailed_plan(source: ProfileRef, target: ProfileRef, *, delete: bool = True
         else:
             kind = "unchanged"
         field_changes = session_field_changes(source_data, target_data)
-        activity_values = [
-            value
-            for value in (
-                (source_data or {}).get("lastActivityAt"),
-                (target_data or {}).get("lastActivityAt"),
-            )
-            if isinstance(value, (int, float))
-        ]
+        activity_values = [timestamp_seconds((item or {}).get("lastActivityAt")) or 0
+                           for item in (source_data, target_data)]
         sessions.append(
             {
                 "indexName": name,
@@ -322,8 +338,8 @@ def target_backend_processes(target: ProfileRef, resume_ids: set[str] | None = N
             text=True,
             stderr=subprocess.DEVNULL,
         )
-    except (OSError, subprocess.CalledProcessError):
-        raise SyncError("无法检查 Claude 后台进程，请稍后重试。")
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise SyncError("无法检查 Claude 后台进程，请稍后重试。") from exc
 
     markers = (
         f"/{target.account_id}/{target.profile_id}/",

@@ -18,7 +18,7 @@ from .migration_plan import check_transcript_paths, file_plan, inspect_files, pl
 from .migration_writes import apply_import, atomic_copy, restore_import as restore_import
 from .project_paths import colliding_targets
 from .storage import remove_package
-from .workflow import detailed_plan, iso_now, profile_summary, retained_issues, run_sync_workflow, source_sessions, unresolved
+from .workflow import detailed_plan, iso_now, profile_summary, retained_issues, run_sync_workflow, source_sessions, target_ahead, unresolved
 
 
 class MappingIssue(SyncError):
@@ -275,6 +275,11 @@ class AccountTransfers:
         target_summary = profile_summary(target_layout, target)
         target_summary.update(self.identity(target_key, rows))
         plan = detailed_plan(source, target, delete=mode == "mirror")
+        # The picker must keep warning about newer target rows even when those
+        # rows have just been removed from the selected set.
+        destinations = {row["indexName"]: row.get("target") for row in plan["sessions"]}
+        for choice in choices:
+            choice["targetAhead"] = target_ahead(choice, destinations.get(choice["indexName"]))
         if index_hashes(target.session_dir) != before or source.index_hashes() != incoming:
             raise SyncError("比较过程中会话已改变，请刷新比较。")
         blockers = []
