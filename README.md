@@ -4,37 +4,30 @@
 [![Python 3.9+](https://img.shields.io/badge/Python-3.9%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-d97757.svg)](LICENSE)
 
-[简体中文](docs/README.zh-CN.md)
+[简体中文](docs/README.zh-CN.md) · [Changes in 0.5.0](CHANGELOG.md)
 
-Choose a **source account** and a **target account** to transfer Claude Desktop Code session indexes, conversation context, and project memory. Use the same interface on one Mac or move an encrypted account package to another Mac.
+Move **Claude Desktop Code** sessions between local accounts or continue selected projects on another Mac. Preview the destination before writing, inspect branch changes and restore from a backup if needed.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/dashboard-dark.png">
-  <img alt="Account-based context transfer" src="docs/dashboard.png">
+  <img alt="Preview of a merge between two workspaces, with added, updated and retained sessions" src="docs/dashboard.png">
 </picture>
 
-## Version 0.4
+## Choose what to move
 
-- A refreshed interface in the style of claude.ai: warm ivory canvas, clay accent, serif headings, and quiet hairline cards.
-- Sidebar navigation for **账号同步 (Sync)**, **运行记录 (History)**, and **设置 (Settings)**, with recent tasks and the signed-in account at a glance. The sidebar collapses on desktop and becomes a drawer in narrow windows.
-- Source and target accounts sit in one composer-style card with the memory scope and a single sync button.
-- Light, dark, or follow-system appearance under **设置 → 外观 (Appearance)**.
-- New app icon and browser favicon.
+| Goal | Control in the app | Effect |
+| --- | --- | --- |
+| Keep work from both accounts | **合并** (Merge), the default in the interface | Add source entries, update matching IDs and retain target-only entries |
+| Bring over a few sessions | **全部 … 个会话** (session picker) beside the source workspace | Merge only selected entries. Unselected entries stay in place |
+| Make the destination list match the source | **镜像** (Mirror) | Also remove target-only entries. A local index mirror leaves the transcript files in place |
+| Move to a different Mac | **导出来源账号** (Export) and **导入迁移包** (Import) | Opening the package prepares a preview. Confirm the transfer to write it |
+| Undo an operation | **运行记录 → 本机备份 → 恢复** (History → Backups → Restore) | Compare with the saved snapshot, back up current state and apply the restore |
 
-### Carried over from 0.3
+The tool matches entries by index ID. Two sessions can have the same title and remain separate. For a matching ID, the source entry wins. **Search and filters in the comparison only change the view.** Use the source session picker to restrict a transfer.
 
-- Accounts are shown by email, separately from their organization/workspace profiles.
-- Ordinary `Claude` and third-party `Claude-3p` deployments have distinct identities.
-- The source must be selected explicitly; modification time never silently chooses a different source.
-- Session comparison and memory comparison show what will change.
-- A preview is bound to exact account/profile identities. Changed data requires a refreshed preview.
-- Encrypted `.crsync` packages carry the selected account's indexed conversations, linked prior branches, subagents, associated artifacts, file history, and project memory.
-- Cross-Mac import maps home directories automatically and supports explicit project path overrides.
-- Target backups, write verification, delayed checks, and failed-import rollback are included.
+## Install or upgrade
 
-## Install
-
-Requirements: macOS 12+, Python 3.9+, and an `openssl enc` implementation supporting PBKDF2. The current interface is in Simplified Chinese. Node.js is needed only to rebuild the frontend.
+Requires macOS 12+, Python 3.9+ and an OpenSSL or LibreSSL implementation that supports PBKDF2. The app ships with a built, Simplified Chinese interface. Node.js is only needed for frontend development.
 
 ```bash
 git clone https://github.com/Beiciccc/claude-recent-sync.git
@@ -43,119 +36,109 @@ cd claude-recent-sync
 open "$HOME/Applications/Claude Recent Sync.app"
 ```
 
-The app opens its local interface at `http://127.0.0.1:47631`. The installer bundles the modules and built interface, uses the selected local Python interpreter, and applies an ad-hoc signature.
+The app opens the [local dashboard](http://127.0.0.1:47631) in a browser. The installer stages the application on the destination volume, verifies its assets and ad-hoc signature, and then replaces a recognized installation. To select a Python interpreter, use `PYTHON_BIN=/path/to/python3 ./scripts/install-macos-app.sh`.
 
-## Transfer Between Local Accounts
+To upgrade an existing checkout, finish any active tasks, run `git pull --ff-only` and run the installer again. If the launcher detects an earlier service still running, sign out of macOS and sign back in, then open the app. Reload any old browser tabs and check for **v0.5.0** in the sidebar.
 
-1. Select the email under **来源账号 (Source account)** and **目标账号 (Target account)**.
-2. Select the organization/workspace under each account. Check the ordinary/third-party mode label.
-3. Review **会话比较 (Sessions)** and **记忆比较 (Memory)** below the summary.
-4. Click **同步到目标账号 (Sync to target account)**.
-5. Wait for validation and the delayed check to finish.
+## Transfer on one Mac
 
-The target session list becomes a mirror of the selected source list, including target-only deletions. The source remains unchanged.
+1. Sign in to the intended target in Claude Desktop and open Code. If the workspace is missing, create a Code session and refresh the dashboard.
+2. Under **账号同步**, choose the source account and workspace. Confirm the destination, including the ordinary or third-party deployment. The app can suggest the active target, but you always choose the source.
+3. For a partial transfer, open the source session picker. Search by title, directory or index name, filter by project, sort by transcript size and select across projects. To move one project, clear the selection first, then select its matching entries. You can also deselect entries with newer target progress.
+4. Expand rows under **会话比较** to compare titles, branches, turn counts, activity and paths. More turns or later activity on the target triggers a warning. Save and finish related work before proceeding.
+5. Click **核对并同步** and check the account IDs, workspaces and expected changes before confirming. You can minimize the progress dialog. After an interrupted connection the app checks the task status again. The delayed verification is read-only.
 
-Claude's transcripts and project memory are shared by project on the same Mac, not isolated per account. Local transfer verifies and reconnects those existing records; it does not invent separate historical memory versions for each account.
+![Selecting sessions in one project and reviewing the estimated size of the main transcripts](docs/scope.png)
 
-### Account Emails
+### Shared data and checks
 
-The app reads exact account UUID/email pairs from the local CLI login metadata and its known configuration backups. Discovered addresses are remembered locally across account switches. It does not guess identity from conversation text or decrypt credential caches.
+On one Mac, Desktop Code's account-specific entries point to transcripts and memory in a shared local project store. A local merge or mirror updates target entries only. Project memory remains shared across accounts.
 
-Accounts without reliable email metadata are marked **待绑定账号 (Email not linked)**. Select one and use the pencil beside its source/target heading to enter its email. Manual labels can be cleared in the same dialog. They only change the display label, not Claude login state or the underlying sync destination. The same email in ordinary and third-party modes remains two distinct destinations.
+Click an account's check status to see problems. Previews read all records in main transcripts up to 1 MiB and sample the first and last records in larger files. **完整检查** (Full check) reads the linked main transcripts for the whole workspace, with a 32 MiB limit per line. This checks file structure and linkage. Whether Claude can resume a particular conversation also depends on the local client and its runtime.
 
-Mappings are stored privately in `~/.claude/claude-recent-sync/account-emails.json`. The selected source email travels inside the encrypted migration package; packages from earlier versions without an email can be labeled after import.
+You can exclude problematic source entries in the picker. A manual local merge can retain an existing unlinked target entry byte for byte, with a warning. It does not recover the missing conversation. New gaps, invalid indexes and damaged records still require attention.
 
-## Move to Another Mac
+### Identity and automatic transfers
 
-On the source Mac:
+The app reads exact account UUID and email pairs from local CLI metadata and known configuration backups. It stores labels in `~/.claude/claude-recent-sync/account-emails.json`. Click the pencil to set or clear a display label. Labels do not change the login or the underlying destination. Ordinary `Claude` and third-party `Claude-3p` deployments remain separate even for the same email address.
 
-1. Select the source account and its workspace.
-2. Choose whether to include global memory.
-3. Click **导出来源账号 (Export source account)** in the sidebar.
-4. Record the migration passphrase, then download the encrypted `.crsync` file.
+Ordinary-mode automatic merging and launch at login are optional, both off by default. When enabled, the watcher establishes the current login as its starting point. It requires a stable switch while running and an unambiguous workspace. It retains target-only entries and skips an automatic write if newer target progress or a conflict requires review. Check **运行记录** for details. Launch at login starts the background service without opening a browser.
 
-Move that file through a channel of your choice, such as a removable drive, AirDrop, or iCloud Drive. The application does not automatically upload it anywhere.
+## Move to another Mac
 
-On the destination Mac:
+**On the source Mac**, choose the account, workspace and sessions. You can export without a target. Click **导出来源账号**, decide whether to include global memory, save the passphrase separately and download the encrypted `.crsync` file. Transfer it yourself using a drive, AirDrop or another channel you trust.
 
-1. Install this app and sign in to the intended Claude account. Open Code once so the account/workspace can be discovered.
-2. Click **导入迁移包 (Import package)** in the sidebar, select the file, and enter its passphrase.
-3. The imported account snapshot becomes the source. Select the destination account and workspace.
-4. Review the session and memory differences. Correct any missing project paths in **项目路径映射 (Project path mapping)**.
-5. Click **同步到目标账号**.
+**On the destination Mac**, move the project files separately. Sign in to the intended account, open Code, select **导入迁移包** and enter the passphrase. If you mistype it, retry with the existing upload or resume it from **本机存储**.
 
-Opening a package only decrypts and previews it. Target records are changed only by the sync action.
+- Review **项目路径映射**. The home directory is mapped automatically. Use absolute paths for moved projects and click **应用并检查**. Distinct names can map to the same flattened Claude directory. Only orphaned memory files may remain in an older project, so inspect removals even if no collision is detected.
+- Review **记忆比较** and **转录与附件**. The app asks for additional confirmation when a replacement transcript is smaller or another workspace references it. Size alone does not establish which copy is newer.
+- **Merge applies to session entries.** Import still mirrors the included shared project memory directories, including removal of target-only memory files. Global memory is opt-in in the interface and overwrites matching global files. Even a partial export can include all shared memory for the selected projects.
 
-### Migration Scope
-
-| Data | Behavior |
+| Data | Migration scope |
 | --- | --- |
-| Desktop Code indexes | Mirror into the explicitly selected target account/profile |
-| Main and linked prior transcripts | Copy with runtime path mapping; recorded message bodies remain intact |
-| Subagent transcripts and related artifacts | Include those linked to selected sessions |
-| Unrelated sessions in the same project | Excluded from export unless referenced by the selected sessions |
-| Project memory | Include the relevant shared project memory; imported memory directories mirror the source |
-| Global memory | Optional; included global files overwrite matching target files |
-| Existing unrelated target transcripts | Retained |
-| Project code, documents, project-level `CLAUDE.md` | Continue using your existing project transfer, Git, or iCloud setup |
-| Login credentials, cookies, Keychain, provider settings | Not transferred |
-| Claude.ai web/mobile conversations or cloud memory | Not transferred |
+| Selected indexes, main conversations and explicitly linked prior branches | Included. Runtime paths are mapped while the recorded message bodies are preserved |
+| Related subagents, artifacts and file history | Included with their associated sessions. Unrelated target transcripts are retained |
+| Global memory | Optional. Can include `~/.claude/CLAUDE.md`, rules, commands, agents, skills and an existing codex-context directory |
+| Project code, documents and project-level `CLAUDE.md` | Move separately with Git, iCloud or your preferred workflow |
+| Login credentials, cookies, Keychain, provider configuration and connector authorizations | Excluded as login and provider data |
+| Claude.ai web or mobile chats, cloud memory, running processes and unsaved messages | Outside the transfer scope |
 
-Global memory can include `~/.claude/CLAUDE.md`, rules, commands, agents, skills, and an existing local context bridge. Project and global memory can affect other accounts using the same Mac. The interface shows this shared scope.
+### Passphrases and local copies
 
-Packages preserve local data, not running processes, unsaved messages, or remote connector authorization. Custom tools and dependencies may need to be configured on the destination.
+Format 1 packages use OpenSSL or LibreSSL AES-256-CBC, PBKDF2 and an HMAC-SHA256 envelope. The passphrase goes to the encryption process through standard input. The app does not save it in settings or history and cannot recover a lost passphrase. Import checks the authentication tag before decryption, rejects invalid paths and links, and verifies the file manifest. The encrypted file and the unpacked payload each have a 32 GiB limit. Decryption, staging and backups require additional disk space.
 
-## Encryption and Integrity
+Transcripts, attachments and memory files can themselves contain secrets. Open packages only from trusted sources, especially when they contain commands, rules or skills. Protect decrypted copies as you would your other Claude data. **本机存储** (Storage) lets you download an export again, select an opened snapshot, retry an upload or permanently remove an individual local copy. This leaves backups, Claude workspaces and separately saved downloads untouched.
 
-Packages use OpenSSL/LibreSSL AES-256-CBC with PBKDF2 and an HMAC-SHA256 envelope. The passphrase is supplied to the crypto process through standard input and is not written to settings or task history.
+## Backups and recovery
 
-Import checks the authentication tag before decryption, rejects unsafe archive paths and links, verifies the file manifest, and limits unpacked payloads to 32 GiB. Ordinary and third-party authentication state is kept on the destination machine.
+Search **运行记录** by account, date, task, status or error. The **本机备份** tab shows each backup's target, deployment, workspace and checksum availability. A restore rechecks the files and lists changes to entries and shared files before confirmation. If you restore an empty list, the target workspace loses its current entries. A new backup captures the state before restoring.
 
-After opening a package, its decrypted working copy is kept in the app's private local state directory. Protect that directory and the exported packages as you would other Claude data.
-
-## Backups and Restore
-
-The **运行记录 (History)** page lists operations and backups. Cross-Mac import backs up both the target indexes and every context or memory file it changes. A failed write or validation rolls those changes back. Restoring a backup creates another backup of the current state first.
-
-Default locations:
+Legacy snapshots may have counts but no original file checksums. A restore stops if it would remove a transcript still referenced in another workspace. On a failed write, rollback attempts to undo the tool's own changes and preserve intervening edits. The app reports changes it cannot safely reverse. A crash or power loss can interrupt a multi-file operation. Keep an independent backup of important data.
 
 ```text
 ~/.claude/backups/claude-recent-sync/
 ~/.claude/claude-recent-sync/exports/
 ~/.claude/claude-recent-sync/imports/
+~/.claude/claude-recent-sync/uploads/
 ```
 
-The ordinary-mode account-switch watcher and launch-at-login controls in **设置 (Settings)** remain optional and off by default. Manual transfers always use the accounts explicitly selected in the interface.
-
-## CLI Compatibility
-
-The existing index-only commands remain available:
+## Command line
 
 ```bash
 ./bin/claude-recent-sync list
-./bin/claude-recent-sync diff --from previous --to current
-./bin/claude-recent-sync mirror --from previous --to current --dry-run
+./bin/claude-recent-sync sessions previous --search "project" --json
+./bin/claude-recent-sync sessions current --issues
+./bin/claude-recent-sync doctor current --quick
 ./bin/claude-recent-sync doctor current
+./bin/claude-recent-sync diff --from previous --to current --no-delete
+./bin/claude-recent-sync mirror --from previous --to current --no-delete --dry-run
 ./bin/claude-recent-sync ui
 ```
 
-CLI aliases retain their original meaning. The visual account selector and encrypted migration packages use explicit account/profile identities instead.
+The CLI retains its original aliases and defaults. `previous` uses the most recently modified non-current account. Prefer explicit account and profile IDs for important transfers. Full `mirror` and `watch` remove target-only entries unless you supply `--no-delete`. Use `--session local_example.json` with `diff`, `mirror` or `doctor`, substituting exact names from `sessions`. Repeat the option to select multiple entries. Partial transfers always merge.
 
 ## Development
+
+Try the production UI with disposable example data in a temporary home. The demo prints its local URL, disables the real watcher and simulates login-item changes. Stop it with Ctrl+C. Alternative scenarios include `single`, `empty` and `gaps`.
+
+```bash
+python3 -B scripts/demo.py --port 0
+```
+
+Use Node.js 22.12+ for the development tools. The browser test uses an installed Mac Chrome or Playwright Chromium. To test other engines, install them with Playwright and set `CRS_BROWSER=webkit` or `CRS_BROWSER=firefox`.
 
 ```bash
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 cd frontend
 npm ci
+npm test
 npm run build
+npx playwright install chromium
+npm run test:browser
+cd ..
+python3 scripts/check_release.py
 ```
 
-The production bundle is stored in `src/claude_recent_sync/web_dist`. The local server's Content-Security-Policy allows only same-origin resources, so the interface uses bundled assets and system fonts. Development servers can use `--claude-dir`, `--projects-dir`, and `--state-dir` to isolate all test data and backups.
+Commit the production assets in `src/claude_recent_sync/web_dist` with UI changes. For a release, update `__version__` in `src/claude_recent_sync/__init__.py`, run `python3 scripts/check_release.py --sync-version`, then `python3 -m build` and `python3 scripts/check_release.py --dist dist`.
 
-Tests cover email detection and persistence, account/profile selection, deployment separation, stale previews, transcript and memory integrity, package authentication, archive path rejection, path mapping, rollback, restore, and the HTTP export/import flow.
-
-## Limits
-
-This is an unofficial utility, not affiliated with Anthropic. Its interface borrows the general look of claude.ai but uses its own artwork. It relies on Claude Desktop's local storage layout, which may change with future releases. Back up important records, verify the selected direction, and finish active Claude work before replacing its local records.
-
-[MIT License](LICENSE)
+This is an unofficial utility with no Anthropic affiliation. Claude Desktop's local storage layout may change with future releases. [MIT license](LICENSE)
