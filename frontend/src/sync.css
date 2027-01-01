@@ -199,3 +199,11 @@
 }
 .mapping-actions { flex-wrap: wrap; }
 .mapping-draft { margin: 0 14px 12px; color: var(--warning); font-size: 12.5px; }
+.health-issues small { display: block; margin-top: 3px; color: var(--text-200); font-size: 12px; }
+.callout > span { min-width: 0; flex: 1; }
+.callout .secondary-button { font-size: 12.5px; }
+@media (max-width: 500px) {
+  .callout { flex-wrap: wrap; }
+  .callout > span { min-width: calc(100% - 36px); }
+  .callout .secondary-button { margin-left: 26px; }
+}

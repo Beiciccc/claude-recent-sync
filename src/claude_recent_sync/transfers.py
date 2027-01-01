@@ -17,7 +17,7 @@ from .cli import ProfileRef, SyncError, doctor_profile, file_sha256, index_hashe
 from .migration_plan import file_plan, inspect_files, plan_signature
 from .migration_writes import apply_import, atomic_copy, restore_import as restore_import
 from .storage import remove_package
-from .workflow import detailed_plan, iso_now, profile_summary, retained_issues, run_sync_workflow, source_sessions
+from .workflow import detailed_plan, iso_now, profile_summary, retained_issues, run_sync_workflow, source_sessions, unresolved
 
 
 class MappingIssue(SyncError):
@@ -265,6 +265,14 @@ class AccountTransfers:
             raise SyncError("比较过程中会话已改变，请刷新比较。")
         blockers = []
         invalid = retained_issues(plan, target_summary["health"])
+        missing = unresolved(target_summary["health"])
+        # A local merge never writes the retained index or the shared transcript.
+        # Package imports can replace shared files, so keep their stricter check.
+        gaps = {} if is_package else {name: missing[name] for name in invalid if name in missing}
+        invalid -= gaps.keys()
+        for item in plan["sessions"]:
+            if item["indexName"] in gaps:
+                item["retainedMissing"] = True
         if invalid:
             blockers.append(f"要保留的目标会话中有 {len(invalid)} 个索引或转录异常，请先检查目标工作区。")
         if source.session_dir.resolve() == target.session_dir.resolve():
@@ -284,7 +292,8 @@ class AccountTransfers:
         target_signature = plan_signature(context_signature(target_layout, target), memory, payload)
         with self.lock:
             self.plans[plan_id] = {"params": params, "fingerprint": fingerprint, "incoming": incoming,
-                                   "before": before, "targetFingerprint": target_signature, "blockers": blockers}
+                                   "before": before, "targetFingerprint": target_signature, "blockers": blockers,
+                                   "retainedMissing": gaps}
             if len(self.plans) > 128:
                 self.plans.pop(next(iter(self.plans)))
         return {"accounts": rows, "source": source_summary, "target": target_summary,
@@ -292,7 +301,7 @@ class AccountTransfers:
                 "plan": plan, "planId": plan_id, "context": scope, "mode": mode,
                 "projectMappings": paths, "missingPaths": missing_paths, "blockers": blockers,
                 "generatedAt": iso_now(), "includeGlobal": include_global, "memoryPlan": memory,
-                "payloadPlan": payload, "hasGlobal": has_global}
+                "retainedMissing": sorted(gaps), "payloadPlan": payload, "hasGlobal": has_global}
 
     def run(self, plan_id, progress=None, settle_delay=5):
         with self.lock:
@@ -313,6 +322,7 @@ class AccountTransfers:
         with self.lock:
             current = self.plans.pop(fresh["planId"], None)
         if (not current or current["incoming"] != reviewed["incoming"] or current["before"] != reviewed["before"]
+                or current["retainedMissing"] != reviewed["retainedMissing"]
                 or current["fingerprint"] != reviewed["fingerprint"]
                 or current["targetFingerprint"] != reviewed["targetFingerprint"] or current["blockers"]):
             raise SyncError("账号数据自比较后已改变，请刷新差异再同步。")
@@ -321,10 +331,11 @@ class AccountTransfers:
         before_context = account_context(source_layout, source)
         result = run_sync_workflow(target_layout, source, target, progress=progress, settle_delay=settle_delay,
                                    delete=params["mode"] == "mirror", expected_source=reviewed["incoming"],
-                                   expected_target=reviewed["before"])
+                                   expected_target=reviewed["before"], retained_missing=reviewed["retainedMissing"])
         context = account_context(target_layout, target)
         if (not set(before_context["projectRoots"]).issubset(context["projectRoots"])
-                or context["missingTranscripts"] or context.get("invalidTranscripts")):
+                or not set(context["missingTranscripts"]).issubset(reviewed["retainedMissing"])
+                or context.get("invalidTranscripts")):
             raise SyncError("目标会话与共享项目记忆的关联验证失败。")
         context.pop("projectRoots", None)
         result.update({"context": context, "sourceAccountKey": params["source_key"], "targetAccountKey": params["target_key"]})

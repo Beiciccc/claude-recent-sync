@@ -219,6 +219,20 @@ try {
     await page.locator(".send-button").getByText("3", { exact: true }).waitFor();
     await audit("selective merge preserved 8 unselected target entries");
   });
+  await session("gaps", 1150, 800, "light", async ({ page, btn, label, audit, dialog }) => {
+    await label("来源账号").selectOption("Claude/lin");
+    await btn("选择可用会话").click();
+    await dialog.getByText(/1 个异常会话已排除/).waitFor();
+    await btn("应用范围").click();
+    await page.locator(".scope-button.restricted").waitFor();
+    await audit("unlinked source excluded and unlinked target flagged");
+    await page.locator(".send-button").click();
+    await dialog.getByText(/本次合并不会修复这些入口/).waitFor();
+    await btn("确认合并").click();
+    await dialog.getByText("已完成，有事项需留意", { exact: true }).waitFor({ timeout: 20000 });
+    await dialog.getByText(/会话 ID.*missing-ideas/).waitFor();
+    await audit("unresolved retained records are warnings, not silent successes");
+  });
   await session("single", 390, 844, "dark", async ({ page, btn, audit }) => {
     await page.locator(".welcome-guide").waitFor();
     await audit("one local account");

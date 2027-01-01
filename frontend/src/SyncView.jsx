@@ -198,6 +198,7 @@ export function SyncReview({ snapshot, pending, onClose, onConfirm }) {
       <p>{snapshot.selectedIndexes ? `只合并已选的 ${snapshot.selectedIndexes.length} 个会话，其他入口保持不变。` :
         mode === "merge" ? "合并会保留目标独有的会话入口。" : "镜像后，目标列表将与来源一致。移除入口会保留原始转录。"}
         按入口 ID 匹配，相同 ID 以来源为准。标题相同的不同会话可同时保留。</p>
+      {snapshot.retainedMissing?.length > 0 && <p className="review-warning">目标有 {snapshot.retainedMissing.length} 个入口暂时找不到转录。它们会原样保留，本次合并不会修复这些入口。</p>}
       {counts.branchChanged > 0 && <p>{counts.branchChanged} 个入口将切换对话分支。</p>}
       {counts.targetAhead > 0 && <p className="review-warning">{counts.targetAhead} 个目标会话的活动时间更晚或轮数更多，同步将覆盖其入口。</p>}
       {fromPackage && <p className="review-warning">将新增或修改 {payloadPlan?.changed ?? 0} 个转录、附件和文件历史，新增或修改 {(memoryPlan?.counts.added || 0) + (memoryPlan?.counts.updated || 0)} 个记忆文件，移除 {memoryPlan?.counts.deleted || 0} 个项目记忆文件。共享文件会影响本机其他账号。</p>}
@@ -221,7 +222,7 @@ export function HealthIssues({ health }) {
   if (!health || health.ok) return null;
   return <ul className="health-issues" tabIndex={0}>
     {(health.invalidIndexes || []).map((name) => <li key={name}><code>{name}</code> 索引无效</li>)}
-    {(health.missingTranscripts || []).map((item) => <li key={item.index}><code>{item.index}</code> 无法定位唯一转录</li>)}
+    {(health.missingTranscripts || []).map((item) => <li key={item.index}><code>{item.index}</code> 无法定位唯一转录<small>会话 ID　{item.cliSessionId}</small></li>)}
     {(health.invalidTranscripts || []).map((item) => <li key={item.index}><code>{item.index}</code> {reasons[item.reason] || "转录异常"}{item.line ? ` · 第 ${item.line} 行` : ""}</li>)}
   </ul>;
 }
@@ -234,7 +235,7 @@ export function HealthDialog({ account, pending, onClose, onCheck }) {
       已检查 {h.indexCount} 个会话，{healthCount(h) ? `发现 ${healthCount(h)} 项异常` : "未发现异常"}。</p>
     <HealthIssues health={h} />
     <p className="dialog-note">{h.sampledTranscripts ? `其中 ${h.sampledTranscripts} 份大转录只检查了首尾记录。` : ""}
-      完整检查会逐行检查关联主转录的格式。检查期间不会改写会话，请等待文件稳定后运行。</p>
+      完整检查会逐行读取整个工作区的关联主转录，核对记录格式。检查期间不会改写会话，请等待文件稳定后运行。</p>
     <div className="dialog-actions">
       <button type="button" className="secondary-button" onClick={onClose} disabled={pending}>关闭</button>
       <button type="button" className="primary-button" disabled={pending || !h.indexCount} onClick={onCheck}><ShieldCheck size={16} />完整检查</button>
@@ -244,7 +245,7 @@ export function HealthDialog({ account, pending, onClose, onCheck }) {
 
 export default function SyncView({ snapshot, selection, onSelection, onDraft, onEmail, onInspect, onImport, onExport,
   onReview, onRefresh, onScope, loading, busy, dirty, mappingDraft, error }) {
-  const { source, target, plan, context, accounts } = snapshot;
+  const { source, target, plan, context } = snapshot;
   const locked = busy || loading;
   const [filter, setFilter] = useState(null);
   const fromPackage = selection.source?.startsWith("package:");
@@ -320,8 +321,15 @@ export default function SyncView({ snapshot, selection, onSelection, onDraft, on
       onSelect={select} onImport={onImport} onRefresh={onRefresh} onExport={onExport} disabled={locked} />}
     {ready && <>
       {snapshot.blockers.length > 0 && !loading && <div role="alert" className="callout callout-danger">
-        <AlertCircle size={16} />{snapshot.blockers.join(" ")}
+        <AlertCircle size={16} /><span>{snapshot.blockers.join(" ")}</span>
+        {!fromPackage && !source.health?.ok && snapshot.sourceSessions?.some((row) => !row.invalid) &&
+          <button type="button" className="secondary-button" disabled={locked} onClick={onScope}>选择可用会话</button>}
       </div>}
+      {!dirty && snapshot.retainedMissing?.length > 0 &&
+        <button type="button" className="caution-row" disabled={locked} onClick={() => onInspect(target)}>
+          <AlertCircle size={15} />目标原有 {snapshot.retainedMissing.length} 个入口暂时找不到转录，合并时会原样保留
+          <ChevronRight size={15} />
+        </button>}
       {fromPackage && <div className="migration-scope">
         <Database size={16} />
         <span>{source.partialExport && "此包只包含部分来源会话。"}导入会镜像相关项目的共享记忆，影响本机其他账号。</span>

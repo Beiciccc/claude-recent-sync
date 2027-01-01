@@ -67,7 +67,7 @@ class RestorePreviews:
         return review
 
     def preview(self, backup_id: str) -> dict:
-        from .workflow import backup_target, detailed_plan, resolve_backup, validate_backup_indexes
+        from .workflow import backup_gaps, backup_target, detailed_plan, resolve_backup, validate_backup_indexes
 
         directory, manifest = resolve_backup(self.layout, backup_id)
         layout, target = backup_target(self.layout, manifest)
@@ -75,6 +75,7 @@ class RestorePreviews:
         incoming = validate_backup_indexes(directory, manifest)
         before = index_hashes(target.session_dir)
         context = []
+        gaps = {}
         shared = dict.fromkeys(("added", "updated", "deleted", "unchanged"), 0)
         if manifest.get("kind") == "account-import":
             # A migration can itself restore a missing transcript. Inspect the
@@ -90,8 +91,8 @@ class RestorePreviews:
                 else:
                     shared["updated"] += 1
             shared["unchanged"] = len(manifest["mutations"]) - len(context)
-        elif not doctor_profile(layout, source)["ok"]:
-            raise SyncError("备份中的索引或关联对话记录无效。")
+        else:
+            gaps = backup_gaps(doctor_profile(layout, source), incoming, before)
 
         plan = detailed_plan(source, target)
         if incoming != index_hashes(source.session_dir) or before != index_hashes(target.session_dir):
@@ -113,7 +114,7 @@ class RestorePreviews:
             token = self._store(backup_id, _signature(directory, manifest, target, incoming, before, context))
         deployment = layout.claude_dir.name
         return {
-            "backupId": backup_id, "restorePlanId": token,
+            "backupId": backup_id, "restorePlanId": token, "retainedMissing": sorted(gaps),
             "createdAt": manifest.get("createdAt") if isinstance(manifest.get("createdAt"), str) else None,
             "kind": manifest.get("kind") or "index-mirror",
             "integrity": "checksummed" if "indexHashes" in manifest else "legacy",

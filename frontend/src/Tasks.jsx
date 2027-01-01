@@ -90,6 +90,7 @@ function Results({ job }) {
     {values.length > 0 && <div className="result-grid">
       {values.map(([value, label]) => <div key={label}><strong>{value}</strong><span>{label}</span></div>)}
     </div>}
+    {result.warning && operation !== "check" && <p className="task-message review-warning">{result.warning}</p>}
     <HealthIssues health={result.targetHealth} />
     {operation === "import" && <p className="task-message">已在本机解密，尚未写入目标工作区。请继续核对项目路径和差异。</p>}
     {result.backup && <p className="task-message">可在「运行记录 → 本机备份」中查看操作前的备份。</p>}
@@ -104,7 +105,7 @@ export function TaskDialog({ task, retryImport }) {
   const warning = job.status === "warning";
   const title = connectionError ? "正在重连本机服务" : active ? "正在处理" :
     job.status === "unknown" ? "暂时无法确认结果" : successful ? doneTitles[job.operation] || "任务完成" :
-    warning ? job.operation === "check" ? "检查发现异常" : "会话已同步，元数据有变化" : "任务未完成";
+    warning ? job.operation === "check" ? "检查发现异常" : job.result?.warning ? "已完成，有事项需留意" : "会话已同步，元数据有变化" : "任务未完成";
   const steps = job.steps || [];
   const errorShown = steps.some((step) => step.state === "failed" && step.detail === job.error);
   return <div className="modal-backdrop">

@@ -128,6 +128,32 @@ def retained_issues(plan: dict, health: dict) -> set[str]:
             if row["kind"] == "retained" and row["indexName"] in affected}
 
 
+def unresolved(health: dict) -> dict[str, str]:
+    return {item["index"]: item["cliSessionId"] for item in health.get("missingTranscripts", [])}
+
+
+def unchanged_gaps(health: dict, allowed: dict[str, str], current: dict, before: dict) -> bool:
+    """An unrelated, byte-identical entry may stay unlinked. Never introduce a new gap."""
+    if health.get("ok"):
+        return True
+    if not health.get("missingTranscripts") or health.get("invalidIndexes") or health.get("invalidTranscripts"):
+        return False
+    return all(allowed.get(name) == session and name in before and current.get(name) == before[name]
+               for name, session in unresolved(health).items())
+
+
+def backup_gaps(health: dict, incoming: dict, before: dict) -> dict[str, str]:
+    gaps = unresolved(health)
+    if not unchanged_gaps(health, gaps, incoming, before):
+        raise SyncError("备份中的索引或关联对话记录无效。")
+    return gaps
+
+
+def gap_warning(count: int) -> str | None:
+    return (f"目标原有 {count} 个入口无法定位转录。已原样保留，未修复或替换这些入口。"
+            if count else None)
+
+
 def detailed_plan(source: ProfileRef, target: ProfileRef, *, delete: bool = True) -> dict[str, Any]:
     plan = compute_plan(source, target, delete=delete)
     source_files = {path.name: path for path in source.index_paths()}
@@ -378,6 +404,7 @@ def run_sync_workflow(
     automatic: bool = False,
     expected_source: dict[str, str] | None = None,
     expected_target: dict[str, str] | None = None,
+    retained_missing: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     def emit(step_id: str, label: str, state: str, detail: str | None = None) -> None:
         if progress:
@@ -399,8 +426,14 @@ def run_sync_workflow(
         raise SyncError("来源工作区没有会话，已停止同步。")
     initial_detail = detailed_plan(source, target, delete=delete)
     initial_plan = compute_plan(source, target, delete=delete)
-    if not delete and retained_issues(initial_detail, doctor_profile(layout, target)):
-        raise SyncError("要保留的目标会话存在异常。请先检查目标工作区的索引和转录。")
+    # Only an explicit local merge can acknowledge a previously shown unlinked entry.
+    allowed = {} if automatic or delete else (retained_missing or {})
+    if not delete:
+        existing = doctor_profile(layout, target)
+        retained = retained_issues(initial_detail, existing)
+        missing = unresolved(existing)
+        if retained != allowed.keys() or any(missing.get(name) != allowed[name] for name in retained):
+            raise SyncError("要保留的目标会话存在异常。请先检查目标工作区的索引和转录。")
     if automatic and initial_detail["counts"]["targetAhead"]:
         raise SyncError("目标已有更新的会话进度，已暂停本次自动同步。请在账号同步页手动核对。")
     emit("scan", "扫描会话索引", "completed", f"发现 {initial_plan.source_count} 个会话")
@@ -409,14 +442,18 @@ def run_sync_workflow(
     require_idle_branches(target, stale_resume_ids(initial_detail))
     emit("conflicts", "检查运行中的会话分支", "completed", "没有需要关闭的旧分支")
 
+    def verify_links(health, label):
+        if not health["ok"] and not unchanged_gaps(health, allowed, index_hashes(target.session_dir), expected_target):
+            raise SyncError(health_error(label, health))
+
     def verify_target() -> None:
         emit("validate", "检查会话关联", "running", None)
         target_health = doctor_profile(layout, target)
-        if not target_health["ok"]:
-            raise SyncError(health_error("目标", target_health))
+        verify_links(target_health, "目标")
         if compute_plan(source, target, delete=delete).changed:
             raise SyncError("写入后会话列表已变化，请刷新比较。")
-        emit("validate", "检查会话关联", "completed", "会话索引与转录关联有效")
+        emit("validate", "检查会话关联", "completed",
+             gap_warning(len(unresolved(target_health))) or "会话索引与转录关联有效")
 
     action = "备份并镜像" if delete else "备份并合并"
     emit("mirror", action, "running", None)
@@ -441,8 +478,8 @@ def run_sync_workflow(
     exact_same = not final_plan["changed"]
     semantic_same = semantic_plan_same(final_plan)
     final_health = doctor_profile(layout, target)
-    if not final_health["ok"]:
-        raise SyncError(health_error("延迟复查", final_health))
+    verify_links(final_health, "延迟复查")
+    warning = gap_warning(len(unresolved(final_health)))
     if exact_same:
         settle_detail = "延迟复查无差异"
     elif semantic_same:
@@ -454,7 +491,8 @@ def run_sync_workflow(
     result = {
         "id": str(uuid.uuid4()),
         "operation": "sync",
-        "status": "success" if exact_same else ("warning" if semantic_same else "failed"),
+        "status": "success" if exact_same and not warning else ("warning" if semantic_same else "failed"),
+        "warning": warning,
         "startedAt": started_at,
         "completedAt": iso_now(),
         "source": {
@@ -798,8 +836,7 @@ def restore_backup_workflow(
     before = index_hashes(target.session_dir)
     if review is not None:
         review.verify(backup_dir, manifest, target, incoming, before, [])
-    if not doctor_profile(layout, source)["ok"]:
-        raise SyncError("备份中的索引或关联对话记录无效。")
+    allowed = backup_gaps(doctor_profile(layout, source), incoming, before)
     emit("scan", "校验备份", "completed", f"发现 {len(incoming)} 个会话")
     plan_detail = detailed_plan(source, target)
     require_idle_branches(target, stale_resume_ids(plan_detail))
@@ -809,7 +846,7 @@ def restore_backup_workflow(
 
     def verify_target() -> None:
         health.update(doctor_profile(layout, target))
-        if not health["ok"]:
+        if not health["ok"] and not unchanged_gaps(health, allowed, index_hashes(target.session_dir), before):
             raise SyncError("恢复后的索引或关联对话记录无效。")
 
     result = mirror_sessions(
@@ -827,7 +864,8 @@ def restore_backup_workflow(
     return {
         "id": str(uuid.uuid4()),
         "operation": "restore",
-        "status": "success",
+        "status": "success" if health["ok"] else "warning",
+        "warning": gap_warning(len(unresolved(health))),
         "startedAt": started_at,
         "completedAt": iso_now(),
         "backupId": backup_id,

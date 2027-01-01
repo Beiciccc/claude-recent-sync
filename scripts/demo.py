@@ -98,6 +98,13 @@ def seed(context, scenario, home):
     session(third.profile_ref("team", "work"), "roadmap", "梳理团队里程碑", "Studio", 21, 310)
     context.transfers.bind_email("Claude-3p/team", "team@example.com")
 
+    if scenario == "gaps":
+        # Unlinked indexes in this throwaway home simulate old Desktop entries.
+        for ref, name in ((target, "ideas"), (source, "widgets")):
+            path = ref.session_dir / f"local_{name}.json"
+            write(path, json.loads(path.read_text()) | {"cliSessionId": f"missing-{name}"}, now)
+        return
+
     # Generate a real snapshot and its inverse. Both can be restored in the UI.
     sync = workflow.run_sync_workflow(layout, source, target, settle_delay=0)
     restore = workflow.restore_backup_workflow(layout, Path(sync["backup"]).name)
@@ -162,7 +169,7 @@ def isolate(home):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=0, help="Loopback port (0 chooses an available port)")
-    parser.add_argument("--scenario", choices=("default", "single", "empty"), default="default")
+    parser.add_argument("--scenario", choices=("default", "single", "empty", "gaps"), default="default")
     args = parser.parse_args()
     if not 0 <= args.port <= 65535 or args.port == server.DEFAULT_PORT:
         parser.error("Choose a valid demo port other than the installed app's port.")

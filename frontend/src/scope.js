@@ -4,7 +4,7 @@ const fold = (text) => text.normalize("NFKC").toLocaleLowerCase("zh-CN");
 
 export function scopeRows(sessions) {
   return sessions.map((session) => ({
-    ...session, label: sessionTitle(session),
+    ...session, label: sessionTitle({ title: session.title, invalid: session.issue === "invalid_index" }),
     text: fold([session.title, session.cwd, session.indexName].filter(Boolean).join(" ")),
   }));
 }

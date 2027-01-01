@@ -85,6 +85,7 @@ export default function RestoreDialog({ backup, accounts, token, onCancel, onCon
         {review.targetCountAfter === 0 && review.targetCountBefore > 0 &&
           <p className="form-error">这份备份的列表为空，恢复后会清空此工作区的会话入口。</p>}
         {counts.targetAhead > 0 && <p className="review-warning">{counts.targetAhead} 个会话的当前进度较新，恢复将替换这些入口。</p>}
+        {review.retainedMissing?.length > 0 && <p className="review-warning">目标有 {review.retainedMissing.length} 个入口无法定位转录，备份中它们的内容与当前一致，恢复不会改动这些入口。</p>}
         {review.contextFileCount > 0 && <p className="review-warning">
           将找回 {contextCounts.added} 个、替换 {contextCounts.updated} 个、移除 {contextCounts.deleted} 个共享文件，可能影响本机其他账号。
         </p>}
