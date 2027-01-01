@@ -68,6 +68,10 @@ def check_ui(root: Path) -> None:
         path = web / name
         if web.resolve() not in path.resolve().parents or not path.is_file() or not path.stat().st_size:
             raise ValueError(f"Missing or invalid UI asset: {name}")
+    extras = {path.relative_to(web).as_posix() for path in web.rglob("*")
+              if path.is_file() and not path.name.startswith(".")} - names - {"index.html"}
+    if extras:
+        raise ValueError("Unexpected built files: " + ", ".join(sorted(extras)) + ". Run npm run build in frontend/")
     for name in ("favicon-32.png", "favicon.svg", "apple-touch-icon.png", "theme-init.js"):
         if name not in names or (web / name).read_bytes() != (root / "frontend/public" / name).read_bytes():
             raise ValueError(f"Stale or unreferenced UI asset: {name}. Run npm run build in frontend/")

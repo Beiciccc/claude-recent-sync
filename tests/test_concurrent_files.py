@@ -14,6 +14,7 @@ class ConcurrentFileTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "local_other.json"
             replacement = path.with_suffix(".new")
+            read = cli.file_sha256
             for module in (cli, migration_writes):
                 write(path, '{"title":"old"}')
                 digest = cli.file_sha256(path)
@@ -24,7 +25,6 @@ class ConcurrentFileTests(unittest.TestCase):
                     replacement.replace(original)
                     return observed
 
-                read = cli.file_sha256
                 with self.subTest(module=module.__name__), patch.object(module, "file_sha256", side_effect=replace_after_read):
                     with self.assertRaisesRegex(cli.SyncError, "改变"):
                         if module is cli:

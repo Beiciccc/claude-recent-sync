@@ -36,9 +36,31 @@ osacompile -o "$staged" "$work_dir/launcher.applescript"
 
 resources="$staged/Contents/Resources"
 mkdir -p "$resources/bin" "$resources/runtime"
-ditto --norsrc "$repo_root/src/claude_recent_sync" "$resources/runtime/claude_recent_sync"
-find "$resources/runtime" -type d -name "__pycache__" -prune -exec rm -rf {} +
-find "$resources/runtime" -type f -name '* *.py' -delete
+# Only stage application modules and browser assets that belong to this build.
+# File providers sometimes leave "name 2.js" or an older bundle in the checkout.
+"$python_bin" -IB - "$repo_root/src/claude_recent_sync" "$resources/runtime/claude_recent_sync" <<'PY'
+import re
+import shutil
+import sys
+from pathlib import Path
+
+source, package = map(Path, sys.argv[1:3])
+package.mkdir()
+for module in source.glob("*.py"):
+    if module.stem.isidentifier() and module.is_file() and not module.is_symlink():
+        shutil.copyfile(module, package / module.name)
+web = source / "web_dist"
+html = (web / "index.html").read_text(encoding="utf-8")
+assets = set(re.findall(r"""(?:src|href)=["']/([^"']+)["']""", html))
+for name in sorted(assets | {"index.html"}):
+    path = web / name
+    if (Path(name).is_absolute() or ".." in Path(name).parts or path.is_symlink()
+            or not path.is_file() or not path.stat().st_size or path.resolve() != web.resolve() / name):
+        sys.exit(f"Missing frontend asset: {name}. Rebuild the frontend and retry.")
+    destination = package / "web_dist" / name
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(path, destination)
+PY
 cp "$repo_root/scripts/macos-launcher.py" "$resources/bin/"
 launcher="$resources/bin/claude-recent-sync-ui"
 {
@@ -78,6 +100,14 @@ plist="$staged/Contents/Info.plist"
 if [[ -f "$resources/Assets.car" ]]; then
   mv "$resources/Assets.car" "$work_dir/"
 fi
+# osacompile inserts permission strings for unrelated AppleScript applications.
+# This launcher runs the bundled local server and opens the browser.
+for key in NSCameraUsageDescription NSMicrophoneUsageDescription NSCalendarsUsageDescription \
+    NSAppleMusicUsageDescription NSContactsUsageDescription NSHomeKitUsageDescription \
+    NSPhotoLibraryUsageDescription NSRemindersUsageDescription NSSiriUsageDescription \
+    NSSystemAdministrationUsageDescription; do
+  plutil -remove "$key" "$plist" >/dev/null 2>&1 || true
+done
 plutil -remove CFBundleIconName "$plist" >/dev/null 2>&1 || true
 plutil -remove LSMinimumSystemVersionByArchitecture "$plist" >/dev/null 2>&1 || true
 plutil -replace CFBundleIconFile -string "applet.icns" "$plist"

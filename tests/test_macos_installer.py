@@ -111,12 +111,20 @@ class InstallerTests(unittest.TestCase):
                 child.wait(timeout=5)
 
     def test_install_reuse_and_upgrade_only_after_validation(self):
+        source = self.home / "src/claude_recent_sync"
+        extras = ("settings.json", "workflow 2.py", "web_dist/theme-init 2.js", "web_dist/assets/index-obsolete.js")
+        for name in extras:
+            (source / name).write_text("not shipped")
         self.install()
+        for name in extras:
+            self.assertFalse((self.bin.parent / "runtime/claude_recent_sync" / name).exists())
         original = self.app.stat().st_ino
         info = self.app / "Contents/Info.plist"
         metadata = plistlib.loads(info.read_bytes())
         self.assertEqual(metadata["CFBundleShortVersionString"], __version__)
         self.assertNotIn("CFBundleIconName", metadata)
+        self.assertNotIn("NSMicrophoneUsageDescription", metadata)
+        self.assertNotIn("NSCameraUsageDescription", metadata)
         self.assertTrue((self.bin.parent / metadata["CFBundleIconFile"]).is_file())
         self.assertFalse((self.bin.parent / "Assets.car").exists())
         help_text = subprocess.check_output([self.launcher, "--help"], env=self.env, text=True)

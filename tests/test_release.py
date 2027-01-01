@@ -53,6 +53,11 @@ class ReleaseTests(unittest.TestCase):
         root = self.scratch()
         for folder in [release.WEB, Path("frontend/public")]:
             shutil.copytree(ROOT / folder, root / folder)
+        unexpected = root / release.WEB / "theme-init 2.js"
+        unexpected.write_text("stale")
+        with self.assertRaisesRegex(ValueError, "Unexpected built"):
+            release.check_ui(root)
+        unexpected.unlink()
         icon = root / release.WEB / "favicon.svg"
         icon.write_text("<svg/>")
         with self.assertRaisesRegex(ValueError, "favicon.svg"):

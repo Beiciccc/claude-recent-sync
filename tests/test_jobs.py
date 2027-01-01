@@ -180,7 +180,7 @@ class JobTests(JobFixture):
 
     def test_no_or_invalid_result_never_leaves_a_job_running(self):
         for value in (None, {"status": "queued"}, {"status": "failed", "error": "任务失败"}):
-            self.assertEqual(self.wait(self.jobs.start_task("sync", lambda _: value))["status"], "failed")
+            self.assertEqual(self.wait(self.jobs.start_task("sync", lambda _, result=value: result))["status"], "failed")
             self.assertIsNone(self.jobs.running_id)
 
     def test_single_job_and_recovery_after_worker_start_error(self):
@@ -365,19 +365,21 @@ class WatcherTests(JobFixture):
         self.run_sync.assert_not_called()
 
     def test_account_or_setting_change_during_scan_stops_before_writing(self):
-        def simulate_scan(*_, progress, **__):
-            progress("scan", "扫描", "completed")
-            action()
-            progress(step, "写入前复核", "running")
-            return {"status": "success"}
+        def scenario(step, action):
+            def simulate_scan(*_, progress, **__):
+                progress("scan", "扫描", "completed")
+                action()
+                progress(step, "写入前复核", "running")
+                return {"status": "success"}
+            return simulate_scan
 
-        self.run_sync.side_effect = simulate_scan
         changes = (
             ("conflicts", lambda: write(self.login, {"ownerAccountId": "account-b"})),
             ("mirror", lambda: self.settings.update({"autoSync": False})),
             ("mirror", lambda: write(self.config, {"deploymentMode": "3p"})),
         )
         for step, action in changes:
+            self.run_sync.side_effect = scenario(step, action)
             with self.subTest(step=step):
                 self.settings.update({"autoSync": True})
                 self.observe("account-b")
