@@ -29,10 +29,30 @@ class ProfileRef:
     profile_id: str
     session_dir: Path
     local_agent_dir: Path | None
+    selected_indexes: tuple[str, ...] | None = None
 
     @property
     def label(self) -> str:
         return f"{self.account_id}/{self.profile_id}"
+
+    def select_indexes(self, names: list[str] | None) -> ProfileRef:
+        """Keep a fixed, validated source scope without copying indexes to a temporary profile."""
+        if names is None:
+            return self
+        if (not isinstance(names, list) or not names or not all(valid_component(name) for name in names)
+                or len(names) != len(set(names))):
+            raise SyncError("请至少选择一个会话，且不能包含无效或重复的索引。")
+        scoped = dataclasses.replace(self, selected_indexes=tuple(sorted(names)))
+        scoped.index_paths()  # Reject missing files before accepting an export job.
+        return scoped
+
+    def index_paths(self) -> list[Path]:
+        if self.selected_indexes is None:
+            return local_json_files(self.session_dir)
+        return list(index_files(self.session_dir, selected=self.selected_indexes).values())
+
+    def index_hashes(self) -> dict[str, str]:
+        return index_hashes(self.session_dir, selected=self.selected_indexes)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -472,7 +492,9 @@ def looks_like_uuid(value: str) -> bool:
 
 
 def compute_plan(source: ProfileRef, target: ProfileRef, delete: bool = True) -> MirrorPlan:
-    source_files = {path.name: path for path in local_json_files(source.session_dir)}
+    if target.selected_indexes is not None or (source.selected_indexes is not None and delete):
+        raise SyncError("仅合并模式可以选择部分来源会话。")
+    source_files = {path.name: path for path in source.index_paths()}
     target_files = {path.name: path for path in local_json_files(target.session_dir)}
 
     added: list[FileChange] = []
@@ -524,25 +546,30 @@ def check_profile_path(layout: ClaudeLayout, ref: ProfileRef) -> None:
         raise SyncError("会话目录无效，或包含符号链接。")
 
 
-def index_files(directory: Path) -> dict[str, Path]:
+def index_files(directory: Path, *, selected: tuple[str, ...] | None = None) -> dict[str, Path]:
     """A strict inventory for writes. An unreadable directory is not an empty one."""
     if directory.is_symlink():
         raise SyncError("会话目录不能是符号链接。")
     try:
         entries = sorted(directory.iterdir())
     except FileNotFoundError:
-        return {}
+        entries = []
     files = {}
     for path in entries:
         if path.match(SESSION_GLOB):
             if path.is_symlink() or not path.is_file():
                 raise SyncError("会话索引包含符号链接或非普通文件。")
             files[path.name] = path
+    if selected is not None:
+        # Require exact names from the directory, even on case-insensitive volumes.
+        if not selected or any(name not in files for name in selected):
+            raise SyncError("所选会话已改变或不属于该工作区，请重新选择。")
+        return {name: files[name] for name in selected}
     return files
 
 
-def index_hashes(directory: Path) -> dict[str, str]:
-    return {name: file_sha256(path) for name, path in index_files(directory).items()}
+def index_hashes(directory: Path, *, selected: tuple[str, ...] | None = None) -> dict[str, str]:
+    return {name: file_sha256(path) for name, path in index_files(directory, selected=selected).items()}
 
 
 def create_backup(
@@ -601,7 +628,7 @@ def _check_index(path: Path, expected: str | None) -> None:
 
 
 def _apply_indexes(
-    source: Path, target: Path, backup: Path, incoming: dict[str, str], before: dict[str, str],
+    source: ProfileRef, target: Path, backup: Path, incoming: dict[str, str], before: dict[str, str],
     after: dict[str, str], verify_target: Callable[[], None] | None,
 ) -> None:
     # Stage on the target volume so replacing one index never exposes a partial file.
@@ -612,13 +639,13 @@ def _apply_indexes(
         previous = staged / "previous"
         previous.mkdir()
         for name in writes:
-            shutil.copy2(source / name, staged / name)
+            shutil.copy2(source.session_dir / name, staged / name)
             _check_index(staged / name, incoming[name])
             if name in before:
                 shutil.copy2(backup / "target-before-sync" / name, previous / name)
                 _check_index(previous / name, before[name])
 
-        if not source.is_dir() or index_hashes(source) != incoming or index_hashes(target) != before:
+        if not source.session_dir.is_dir() or source.index_hashes() != incoming or index_hashes(target) != before:
             raise SyncError("来源或目标会话已改变，请刷新后重试。")
         applied = []
         try:
@@ -633,7 +660,7 @@ def _apply_indexes(
                 else:
                     os.replace(staged / name, path)
                 applied.append(name)
-            if not source.is_dir() or index_hashes(target) != after or index_hashes(source) != incoming:
+            if not source.session_dir.is_dir() or index_hashes(target) != after or source.index_hashes() != incoming:
                 raise SyncError("写入后会话索引校验失败，来源或目标已改变。")
             if verify_target:
                 verify_target()
@@ -678,7 +705,7 @@ def mirror_sessions(
         check_profile_path(ClaudeLayout(source.session_dir.parents[2], layout.projects_dir), source)
     if source.session_dir.resolve() == target.session_dir.resolve():
         raise SyncError("来源和目标不能是同一个组织目录。")
-    incoming = index_hashes(source.session_dir)
+    incoming = source.index_hashes()
     before = index_hashes(target.session_dir)
     if ((expected_source is not None and incoming != expected_source)
             or (expected_target is not None and before != expected_target)):
@@ -699,7 +726,7 @@ def mirror_sessions(
         plan, expected_hashes=before,
     )
     after = incoming if delete else before | incoming
-    _apply_indexes(source.session_dir, target.session_dir, backup_dir, incoming, before, after, verify_target)
+    _apply_indexes(source, target.session_dir, backup_dir, incoming, before, after, verify_target)
     result.update({"backup": str(backup_dir), "targetCountAfter": len(after), "overallSame": after == incoming})
     return result
 
@@ -763,7 +790,9 @@ class SessionLink:
 def profile_links(layout: ClaudeLayout, profile: ProfileRef) -> list[SessionLink]:
     links = []
     requested = set()
-    for path in sorted(profile.session_dir.glob(SESSION_GLOB)):
+    # The unrestricted doctor must also report dangling links and directories.
+    paths = sorted(profile.session_dir.glob(SESSION_GLOB)) if profile.selected_indexes is None else profile.index_paths()
+    for path in paths:
         data = read_session_index(path)
         identifier = data.get("cliSessionId")
         if not valid_component(identifier):

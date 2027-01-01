@@ -179,6 +179,38 @@ async function accountFlow({ page, base, btn, label, dialog, audit, scratch }) {
 
 try {
   await session("default", 1280, 800, "light", accountFlow);
+  await session("default", 901, 748, "dark", async ({ page, btn, label, audit, dialog, base }) => {
+    await label("来源账号").selectOption("Claude/lin");
+    await page.locator(".scope-button").click();
+    await btn("清空选择").click();
+    assert.equal(await btn("应用范围").isDisabled(), true);
+    await label("搜索来源会话").fill("访谈");
+    await page.locator(".scope-list input").first().check();
+    await label("搜索来源会话").fill("时区");
+    await page.locator(".scope-list input").first().check();
+    await btn("清空会话搜索").click();
+    await btn("只看已选").click();
+    assert.equal(await page.locator(".scope-list label").count(), 2);
+    await audit("two selected sessions across projects");
+    await page.setViewportSize({ width: 360, height: 720 });
+    await audit("mobile session scope");
+    await btn("应用范围").click();
+    await page.locator(".scope-button.restricted").waitFor();
+    assert.equal(await btn("镜像").getAttribute("aria-disabled"), "true");
+    await page.locator(".send-button").click();
+    await dialog.getByText(/只合并已选的 2 个会话/).waitFor();
+    await btn("确认合并").click();
+    await dialog.getByText("同步完成", { exact: true }).waitFor({ timeout: 20000 });
+    await btn("完成").click();
+    await page.getByText("已包含全部来源会话，目标独有会话保持不变。").waitFor();
+    const state = await (await page.request.get(base + "/api/state")).json();
+    assert.equal(state.target.sessionCount, 10);
+    await page.locator(".scope-button").click();
+    await label("选择匹配项（10）").check();
+    await btn("应用范围").click();
+    await page.locator(".send-button").getByText("3", { exact: true }).waitFor();
+    await audit("selective merge preserved 8 unselected target entries");
+  });
   await session("single", 390, 844, "dark", async ({ page, btn, audit }) => {
     await page.locator(".welcome-guide").waitFor();
     await audit("one local account");

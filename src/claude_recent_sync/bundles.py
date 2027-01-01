@@ -27,7 +27,7 @@ from typing import Any, NamedTuple
 from .accounts import account_context, project_key
 from .cli import (
     MAX_TRANSCRIPT_LINE_BYTES, ClaudeLayout, ProfileRef, SyncError, file_sha256, file_stamp,
-    inspect_transcript, local_json_files, read_session_index, valid_component,
+    inspect_transcript, read_session_index, valid_component,
 )
 from .workflow import iso_now
 
@@ -320,16 +320,16 @@ def _bundle_inputs(layout, indexes, roots, selected, include_global):
     for path in indexes:
         yield path, "indexes/" + path.name
 
-    selected_ids = defaultdict(set)
-    for path in selected:
-        selected_ids[path.relative_to(layout.projects_dir).parts[0]].add(path.stem)
+    # Only a selected transcript's own sibling directory contains its artifacts.
+    # An unrelated session can have an identical file or folder name deeper down.
+    artifact_roots = {path.with_suffix("") for path in selected}
     for root in roots:
         if root.is_symlink() or not root.is_dir():
             raise SyncError("项目目录在打包期间改变，请刷新后重试。")
         for path in regular_files(root, mirror=root / "memory"):
             rel = path.relative_to(root)
             if (rel.parts[0] == "memory" or path in selected
-                    or selected_ids[root.name].intersection(rel.parts[:-1])):
+                    or any(parent in artifact_roots for parent in path.parents)):
                 yield path, "projects/" + root.name + "/" + rel.as_posix()
 
     history = layout.projects_dir.parent / "file-history"
@@ -351,13 +351,15 @@ def _bundle_inputs(layout, indexes, roots, selected, include_global):
 
 
 def export_bundle(layout: ClaudeLayout, ref: ProfileRef, output: Path, password: str,
-                  include_global: bool = True, progress=None, account_email: str | None = None) -> dict[str, Any]:
+                  include_global: bool = True, progress=None, account_email: str | None = None, *,
+                  selected_indexes: list[str] | None = None) -> dict[str, Any]:
     check_password(password)
+    ref = ref.select_indexes(selected_indexes)
     if progress:
         progress("scan", "关联会话分支与记忆", "running", None)
     if output.exists() or output.is_symlink():
         raise SyncError("迁移包文件已存在，请选择新的文件名。")
-    indexes = local_json_files(ref.session_dir)
+    indexes = ref.index_paths()
     signatures = {p: _signature(p) for p in indexes}
     if any(signature.size > MAX_INDEX_BYTES for signature in signatures.values()):
         raise SyncError("单个会话索引超过 32 MiB，无法导出。")
@@ -412,6 +414,8 @@ def export_bundle(layout: ClaudeLayout, ref: ProfileRef, output: Path, password:
                         "deployment": layout.claude_dir.name, "indexCount": len(indexes),
                         "roots": [{"key": root.name, "cwd": cwd_by_root[root.name]} for root in roots],
                         "context": context, "includeGlobal": include_global, "files": records}
+            if ref.selected_indexes is not None:
+                manifest["partialExport"] = True
             validate_manifest(manifest)
             _primary_transcripts(ref.session_dir, manifest)
             payload = json.dumps(manifest, ensure_ascii=True).encode()
@@ -422,7 +426,7 @@ def export_bundle(layout: ClaudeLayout, ref: ProfileRef, output: Path, password:
             tar.addfile(info, io.BytesIO(payload))
         # Check membership as well as individual signatures. A newly created
         # memory file must not silently disappear from a mirrored snapshot.
-        fresh = _bundle_inputs(layout, local_json_files(ref.session_dir), roots, selected, include_global)
+        fresh = _bundle_inputs(layout, ref.index_paths(), roots, selected, include_global)
         if any(before != after for before, after in zip_longest(inputs, fresh)):
             raise SyncError("来源文件列表在打包期间改变，请等待会话结束后重试。")
         for path, signature in signatures.items():
@@ -512,7 +516,8 @@ def validate_manifest(data: dict[str, Any]) -> dict[str, dict]:
                 or not isinstance(data["files"], list) or len(data["files"]) >= MAX_MEMBERS
                 or not isinstance(data["roots"], list) or not data["roots"]
                 or not isinstance(data["context"], dict) or not _absolute(data["sourceHome"])
-                or type(data.get("includeGlobal", True)) is not bool):
+                or type(data.get("includeGlobal", True)) is not bool
+                or type(data.get("partialExport", False)) is not bool):
             raise ValueError()
         if (not isinstance(data["createdAt"], str) or not data["createdAt"].strip()
                 or any(not valid_component(data[key]) for key in ("accountId", "profileId", "deployment"))):

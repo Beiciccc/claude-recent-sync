@@ -23,6 +23,7 @@ from .cli import (
     file_sha256,
     index_files,
     index_hashes,
+    inspect_profile,
     local_json_files,
     mirror_sessions,
     plan_to_dict,
@@ -128,7 +129,7 @@ def retained_issues(plan: dict, health: dict) -> set[str]:
 
 def detailed_plan(source: ProfileRef, target: ProfileRef, *, delete: bool = True) -> dict[str, Any]:
     plan = compute_plan(source, target, delete=delete)
-    source_files = {path.name: path for path in local_json_files(source.session_dir)}
+    source_files = {path.name: path for path in source.index_paths()}
     target_files = {path.name: path for path in local_json_files(target.session_dir)}
     added = {item.name for item in plan.added}
     updated = {item.name for item in plan.updated}
@@ -184,8 +185,36 @@ def detailed_plan(source: ProfileRef, target: ProfileRef, *, delete: bool = True
     return plan_to_dict(plan) | {"sessions": sessions, "counts": counts}
 
 
+def source_sessions(layout: ClaudeLayout, ref: ProfileRef) -> list[dict[str, Any]]:
+    """Lightweight picker entries from the whole workspace, independent of the active filter."""
+    health, links = inspect_profile(layout, ref)
+    issues = {name: "invalid_index" for name in health["invalidIndexes"]}
+    issues.update({row["index"]: "missing_transcript" for row in health["missingTranscripts"]})
+    issues.update({row["index"]: row["reason"] for row in health["invalidTranscripts"]})
+    sessions = []
+    for link in links:
+        name = link.index.name
+        entry = session_view(link.index, name=name)
+        if entry is None:
+            raise SyncError("来源会话已改变，请刷新后重试。")
+        issue = issues.get(name)
+        size = None
+        if link.transcript:
+            try:
+                size = link.transcript.stat().st_size
+            except OSError:
+                issue = "unreadable"
+        sessions.append({"indexName": name, "title": entry["title"], "cwd": entry.get("cwd"),
+                         "completedTurns": entry.get("completedTurns", 0),
+                         "lastActivityAtIso": entry.get("lastActivityAtIso"),
+                         "linked": size is not None, "transcriptBytes": size,
+                         "invalid": issue is not None, "issue": issue})
+    sessions.sort(key=lambda item: item["lastActivityAtIso"] or "", reverse=True)
+    return sessions
+
+
 def profile_summary(layout: ClaudeLayout, ref: ProfileRef) -> dict[str, Any]:
-    files = local_json_files(ref.session_dir)
+    files = ref.index_paths()
     newest = max((path.stat().st_mtime for path in files), default=None)
     health = doctor_profile(layout, ref)
     return {
@@ -359,7 +388,7 @@ def run_sync_workflow(
     started_at = iso_now()
     emit("scan", "扫描会话索引", "running", None)
     if expected_source is None:
-        expected_source = index_hashes(source.session_dir)
+        expected_source = source.index_hashes()
     if expected_target is None:
         expected_target = index_hashes(target.session_dir)
     source_health = doctor_profile(layout, source)
@@ -396,7 +425,7 @@ def run_sync_workflow(
             expected_source=expected_source, expected_target=expected_target, verify_target=verify_target,
         )
     else:
-        if index_hashes(source.session_dir) != expected_source or index_hashes(target.session_dir) != expected_target:
+        if source.index_hashes() != expected_source or index_hashes(target.session_dir) != expected_target:
             raise SyncError("来源或目标会话已改变，请刷新后重试。")
         mirror_result = no_op_mirror_result(initial_plan)
         verify_target()

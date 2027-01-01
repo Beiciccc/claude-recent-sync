@@ -40,3 +40,10 @@ test("change count excludes retained indexes, shared memory and overlapping risk
   assert.equal(formatBytes(0), "0 B");
   assert.equal(formatBytes(1024 * 1536), "1.5 MiB");
 });
+
+test("a package can never inherit another source's selected scope or mirror strategy", () => {
+  const scope = { ...emptySelection(), sourceProfile: "lab", mode: "mirror", selectedIndexes: ["local_a.json"] };
+  const next = selectionForJob(scope, { operation: "import", status: "success", result: { sourceAccountKey: "package:123" } });
+  assert.equal(next.selectedIndexes, null);
+  assert.equal(next.mode, "merge");
+});

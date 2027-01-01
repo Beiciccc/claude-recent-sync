@@ -493,6 +493,7 @@ class AppContext:
             include_global=first_query_value(query, "includeGlobal", "true") == "true",
             mappings=mappings,
             mode=first_query_value(query, "mode", "mirror"),
+            selected_indexes=query.get("selectedIndexes"),
         )
         return snapshot | {
             "csrfToken": self.csrf_token,
@@ -540,6 +541,7 @@ class AppContext:
     def export_account(self, body):
         key = str(body.get("source") or "")
         layout, ref = self.transfers.catalog.resolve(key, body.get("sourceProfile"))
+        ref = ref.select_indexes(body.get("selectedIndexes"))
         identity = self.transfers.identity(key)
         token = uuid.uuid4().hex
         path = private_dir(self.state_dir / "exports") / (token + ".crsync")
@@ -595,6 +597,25 @@ def required_text(body: dict[str, Any], key: str, label: str) -> str:
     if not isinstance(value, str) or not value.strip() or "\x00" in value:
         raise SyncError(f"请提供有效的{label}。")
     return value
+
+
+def preview_query(body: dict[str, Any]) -> dict[str, list[str]]:
+    """Adapt the CSRF-protected JSON preview to the same state path used at first load."""
+    fields = {"source": "来源账号", "target": "目标账号", "sourceProfile": "来源工作区", "targetProfile": "目标工作区"}
+    if body.keys() - fields.keys() - {"mode", "mappings", "includeGlobal", "selectedIndexes"}:
+        raise SyncError("比较参数无效，请重新选择会话。")
+    query = {key: [required_text(body, key, label)] for key, label in fields.items() if body.get(key) is not None}
+    mode = body.get("mode", "merge")
+    include_global = body.get("includeGlobal", False)
+    mappings = body.get("mappings", {})
+    if mode not in ("merge", "mirror") or not isinstance(include_global, bool):
+        raise SyncError("同步方式或全局记忆选项无效。")
+    if not isinstance(mappings, dict) or not all(isinstance(value, str) for value in mappings.values()):
+        raise SyncError("项目路径映射无效。")
+    query.update(mode=[mode], includeGlobal=[json.dumps(include_global)], mappings=[json.dumps(mappings)])
+    if body.get("selectedIndexes") is not None:
+        query["selectedIndexes"] = body["selectedIndexes"]
+    return query
 
 
 def unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -692,6 +713,8 @@ class AppRequestHandler(BaseHTTPRequestHandler):
                 raise SyncError("比较参数无效，请检查账号和路径。") from exc
             if any(len(values) != 1 for values in query.values()):
                 raise SyncError("比较参数重复，请刷新后重试。")
+            if "selectedIndexes" in query:
+                raise SyncError("选择部分会话时请使用 POST /api/preview。")
             if query.get("includeGlobal", ["true"])[0] not in {"true", "false"}:
                 raise SyncError("全局记忆选项必须是 true 或 false。")
             try:
@@ -756,6 +779,9 @@ class AppRequestHandler(BaseHTTPRequestHandler):
             self.upload_package()
             return
         body = self.read_json_body()
+        if path == "/api/preview":
+            self.send_json(self.context.state(preview_query(body)))
+            return
         if path == "/api/check":
             key = required_text(body, "accountKey", "账号")
             profile = required_text(body, "profileId", "工作区")
@@ -773,6 +799,8 @@ class AppRequestHandler(BaseHTTPRequestHandler):
             self.send_json({"account": account})
             return
         if path == "/api/sync":
+            if "selectedIndexes" in body:
+                raise SyncError("会话范围已绑定到比较结果，请重新比较后再同步。")
             plan_id = required_text(body, "planId", "比较结果")
             job_id = self.context.jobs.start_task(
                 "sync", lambda progress: self.context.transfers.run(plan_id, progress))
@@ -781,6 +809,8 @@ class AppRequestHandler(BaseHTTPRequestHandler):
         if path in {"/api/packages/export", "/api/packages/open"}:
             check_password(required_text(body, "password", "迁移口令"))
             if path == "/api/packages/export":
+                if body.keys() - {"source", "sourceProfile", "includeGlobal", "password", "selectedIndexes"}:
+                    raise SyncError("导出参数无效，请重新选择来源和会话范围。")
                 required_text(body, "source", "来源账号")
                 if body.get("sourceProfile") is not None:
                     required_text(body, "sourceProfile", "来源组织")
@@ -857,7 +887,10 @@ class AppRequestHandler(BaseHTTPRequestHandler):
         return length
 
     def read_json_body(self) -> dict[str, Any]:
-        length = self.content_length(64 * 1024)
+        # Large workspaces can have thousands of explicit index names. Keep
+        # the lower limit for settings and other small, fixed-size requests.
+        path = self.path.partition("?")[0]
+        length = self.content_length(1024 ** 2 if path in ("/api/preview", "/api/packages/export") else 64 * 1024)
         if self.headers.get_content_type() != "application/json":
             raise RequestError(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, "请使用 JSON 格式提交请求。")
         raw = self.rfile.read(length)

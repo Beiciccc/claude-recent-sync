@@ -1,6 +1,6 @@
 import {
   AlertCircle, ArrowDown, ArrowLeftRight, ArrowRight, CheckCircle2, ChevronDown, ChevronRight, CircleHelp,
-  Database, FileCheck2, Folder, FolderInput, GitBranch, HardDrive, Library, LoaderCircle, PackageOpen, Pencil,
+  Database, FileCheck2, ListChecks, Folder, FolderInput, GitBranch, HardDrive, Library, LoaderCircle, PackageOpen, Pencil,
   RefreshCw, ShieldCheck, UserRoundPlus,
 } from "lucide-react";
 import { useState } from "react";
@@ -10,7 +10,7 @@ import { accountName, formatDate, formatRelative, healthCount, modeName, shortId
 import { Address, Avatar, Dialog, IconButton } from "./ui";
 import "./sync.css";
 
-function Picker({ side, snapshot, selection, onSelect, onEmail, onInspect, disabled, loading }) {
+function Picker({ side, snapshot, selection, onSelect, onEmail, onInspect, onScope, disabled, loading }) {
   const source = side === "source";
   const title = source ? "来源" : "目标";
   const data = snapshot[side];
@@ -79,7 +79,13 @@ function Picker({ side, snapshot, selection, onSelect, onEmail, onInspect, disab
             {selected.profiles.map((p) => <option key={p.profileId} value={p.profileId}>{p.profileId} · {p.sessionCount} 个会话</option>)}
           </select>
         </label>
-        <span className="picker-total">{profile?.sessionCount ?? "—"} 个会话</span>
+        {source && !selected.isPackage && snapshot.sourceSessions?.length > 0 ?
+          <button type="button" className={`scope-button ${snapshot.selectedIndexes ? "restricted" : ""}`}
+            title="选择要合并或导出的会话" onClick={onScope} disabled={disabled || loading}>
+            <ListChecks size={14} />
+            {snapshot.selectedIndexes ? `已选 ${snapshot.selectedIndexes.length}/${snapshot.sourceSessions.length}` :
+              `全部 ${snapshot.sourceSessions.length} 个会话`}<ChevronDown size={12} />
+          </button> : <span className="picker-total">{profile?.sessionCount ?? "—"} 个会话</span>}
         {showHealth && data.newestSessionIso && <span className="picker-date" title={formatDate(data.newestSessionIso)}>
           {formatRelative(data.newestSessionIso)}{selected.isPackage ? "导出" : "更新"}
         </span>}
@@ -173,7 +179,7 @@ export function SyncReview({ snapshot, pending, onClose, onConfirm }) {
   const destructive = counts.deleted || memoryPlan?.counts.deleted || payloadPlan?.counts.updated || counts.targetAhead;
   const impact = [
     ["新增会话", counts.added], ["更新入口", counts.updated],
-    [mode === "merge" ? "保留独有" : "移除入口", mode === "merge" ? counts.retained : counts.deleted],
+    [mode === "merge" ? "保留入口" : "移除入口", mode === "merge" ? counts.retained : counts.deleted],
   ];
   return <Dialog title="核对同步内容" onClose={onClose} pending={pending} name="review-dialog">
     <div className="review-pair">
@@ -188,7 +194,10 @@ export function SyncReview({ snapshot, pending, onClose, onConfirm }) {
     <div className="review-impact">{impact.map(([label, n]) =>
       <div key={label}><strong>{n || 0}</strong><span>{label}</span></div>)}</div>
     <div className="review-info">
-      <p>{mode === "merge" ? "合并会保留目标独有的会话入口。" : "镜像后，目标列表将与来源一致。移除入口会保留原始转录。"}同名入口以来源为准。</p>
+      {source.partialExport && <p className="review-warning">这份迁移包只包含部分来源会话。{mode === "mirror" && "镜像将移除包中没有的目标入口。"}</p>}
+      <p>{snapshot.selectedIndexes ? `只合并已选的 ${snapshot.selectedIndexes.length} 个会话，其他入口保持不变。` :
+        mode === "merge" ? "合并会保留目标独有的会话入口。" : "镜像后，目标列表将与来源一致。移除入口会保留原始转录。"}
+        按入口 ID 匹配，相同 ID 以来源为准。标题相同的不同会话可同时保留。</p>
       {counts.branchChanged > 0 && <p>{counts.branchChanged} 个入口将切换对话分支。</p>}
       {counts.targetAhead > 0 && <p className="review-warning">{counts.targetAhead} 个目标会话的活动时间更晚或轮数更多，同步将覆盖其入口。</p>}
       {fromPackage && <p className="review-warning">将新增或修改 {payloadPlan?.changed ?? 0} 个转录、附件和文件历史，新增或修改 {(memoryPlan?.counts.added || 0) + (memoryPlan?.counts.updated || 0)} 个记忆文件，移除 {memoryPlan?.counts.deleted || 0} 个项目记忆文件。共享文件会影响本机其他账号。</p>}
@@ -234,7 +243,7 @@ export function HealthDialog({ account, pending, onClose, onCheck }) {
 }
 
 export default function SyncView({ snapshot, selection, onSelection, onDraft, onEmail, onInspect, onImport, onExport,
-  onReview, onRefresh, loading, busy, dirty, mappingDraft, error }) {
+  onReview, onRefresh, onScope, loading, busy, dirty, mappingDraft, error }) {
   const { source, target, plan, context, accounts } = snapshot;
   const locked = busy || loading;
   const [filter, setFilter] = useState(null);
@@ -250,18 +259,23 @@ export default function SyncView({ snapshot, selection, onSelection, onDraft, on
     const next = { ...selection, mappings: side === "source" ? {} : selection.mappings, ...(profileOnly
       ? { [side + "Profile"]: value }
       : { [side]: value, [side + "Profile"]: null }) };
-    if (side === "source" && !profileOnly) next.includeGlobal = false;
+    if (side === "source") {
+      next.selectedIndexes = null;
+      next.mode = "merge";
+      if (!profileOnly) next.includeGlobal = false;
+    }
     setFilter(null);
     onSelection(next);
   }
   function swap() {
     setFilter(null);
     onSelection({ ...selection, source: selection.target, sourceProfile: selection.targetProfile,
-      target: selection.source, targetProfile: selection.sourceProfile, mappings: {}, includeGlobal: false });
+      target: selection.source, targetProfile: selection.sourceProfile, mappings: {}, includeGlobal: false,
+      selectedIndexes: null, mode: "merge" });
   }
-  const picker = { snapshot, selection, onSelect: select, onEmail, onInspect, disabled: locked || mappingDraft, loading: loading || dirty };
+  const picker = { snapshot, selection, onSelect: select, onEmail, onInspect, onScope, disabled: locked || mappingDraft, loading: loading || dirty };
   const impact = [
-    ["added", "新增"], ["updated", "更新"], merge ? ["retained", "保留独有"] : ["deleted", "移除入口"], ["unchanged", "一致"],
+    ["added", "新增"], ["updated", "更新"], merge ? ["retained", snapshot.selectedIndexes ? "保留" : "保留独有"] : ["deleted", "移除入口"], ["unchanged", "一致"],
   ];
 
   return <>
@@ -281,12 +295,14 @@ export default function SyncView({ snapshot, selection, onSelection, onDraft, on
         <div className="strategy-side">
           <div className="strategy-options" role="group" aria-label="同步方式">
             {[["merge", "合并"], ["mirror", "镜像"]].map(([mode, label]) =>
-              <button type="button" key={mode} aria-pressed={selection.mode === mode} disabled={locked || mappingDraft}
-                onClick={() => { if (selection.mode !== mode) { setFilter(null); onSelection({ ...selection, mode }); } }}>
+              <button type="button" key={mode} aria-pressed={selection.mode === mode}
+                title={mode === "mirror" && snapshot.selectedIndexes ? "选择全部来源会话后可以使用镜像" : undefined}
+                aria-disabled={locked || mappingDraft || Boolean(mode === "mirror" && snapshot.selectedIndexes)}
+                onClick={() => { if (!locked && !mappingDraft && !(mode === "mirror" && snapshot.selectedIndexes) && selection.mode !== mode) { setFilter(null); onSelection({ ...selection, mode }); } }}>
                 {label}
               </button>)}
           </div>
-          <span className={merge ? "" : "mirror-warning"}>{merge ? "保留目标独有会话" : "移除目标独有入口"}，同名以来源为准</span>
+          <span className={merge ? "" : "mirror-warning"}>{snapshot.selectedIndexes ? "仅合并已选会话，其他入口保持不变" : merge ? "保留目标独有入口，同一会话以来源为准" : "移除目标独有入口，列表与来源一致"}</span>
         </div>
         <button className="send-button" type="button" disabled={locked || dirty || !snapshot.planId || !!snapshot.blockers.length}
           onClick={() => changes ? onReview(snapshot) : onRefresh()}>
@@ -308,7 +324,7 @@ export default function SyncView({ snapshot, selection, onSelection, onDraft, on
       </div>}
       {fromPackage && <div className="migration-scope">
         <Database size={16} />
-        <span>导入会镜像相关项目的共享记忆，影响本机其他账号。</span>
+        <span>{source.partialExport && "此包只包含部分来源会话。"}导入会镜像相关项目的共享记忆，影响本机其他账号。</span>
         <label><input type="checkbox" checked={selection.includeGlobal}
           disabled={locked || mappingDraft || snapshot.hasGlobal === false}
           onChange={(e) => onSelection({ ...selection, includeGlobal: e.target.checked })} />
@@ -347,7 +363,7 @@ export default function SyncView({ snapshot, selection, onSelection, onDraft, on
       </div>}
       {!dirty && !changes && !snapshot.blockers.length && <p className="sync-inline"><CheckCircle2 size={16} />
         {merge && counts.retained ? "已包含全部来源会话，目标独有会话保持不变。" : "没有需要写入的差异。"}</p>}
-      {!snapshot.mappingError && (!dirty || loading) && <Comparison key={selection.mode} snapshot={snapshot} loading={loading} focusFilter={filter} />}
+      {!snapshot.mappingError && (!dirty || loading) && <Comparison key={selection.mode + (snapshot.selectedIndexes?.join(";") || "")} snapshot={snapshot} loading={loading} focusFilter={filter} />}
     </>}
   </>;
 }

@@ -151,7 +151,7 @@ export function RestoreDialog({ backup, targetName, onCancel, onConfirm, pending
   );
 }
 
-export function PackageDialog({ mode, file, uploadId, source, pending, onClose, onSubmit, progress, cancelUpload }) {
+export function PackageDialog({ mode, file, uploadId, source, selectedIndexes, pending, onClose, onSubmit, progress, cancelUpload }) {
   const exporting = mode === "export";
   const [password, setPassword] = useState(() => exporting
     ? Array.from(crypto.getRandomValues(new Uint8Array(16)), (n) => n.toString(16).padStart(2, "0")).join("") : "");
@@ -200,6 +200,7 @@ export function PackageDialog({ mode, file, uploadId, source, pending, onClose, 
       {exporting ? <>
         <p className="review-name">{source.displayName}</p>
         <p className="dialog-meta">{modeName(source)} · {source.profileId} · {source.sessionCount} 个会话</p>
+        {selectedIndexes && <p className="dialog-note">仅导出选中的会话、关联分支和附件，包含这些项目的共享记忆。</p>}
         <label className="option-check"><input type="checkbox" checked={includeGlobal} disabled={pending}
           onChange={(event) => setIncludeGlobal(event.target.checked)} />包含全局记忆（规则、指令、技能等）</label>
       </> : <p className="dialog-meta package-file"><Lock size={14} />{file.name} · {formatBytes(file.size)}</p>}

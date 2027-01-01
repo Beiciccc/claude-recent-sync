@@ -17,7 +17,7 @@ from .cli import ProfileRef, SyncError, doctor_profile, file_sha256, index_hashe
 from .migration_plan import file_plan, inspect_files, plan_signature
 from .migration_writes import apply_import, atomic_copy, restore_import as restore_import
 from .storage import remove_package
-from .workflow import detailed_plan, iso_now, profile_summary, retained_issues, run_sync_workflow
+from .workflow import detailed_plan, iso_now, profile_summary, retained_issues, run_sync_workflow, source_sessions
 
 
 class MappingIssue(SyncError):
@@ -68,6 +68,7 @@ class AccountTransfers:
                          **self.catalog.identities.lookup(key, data.get("accountEmail")),
                          "modeLabel": "迁移包 · " + ("第三方模式" if data["deployment"] == "Claude-3p" else "普通模式"),
                          "isPackage": True, "createdAt": data["createdAt"], "isLoggedIn": False,
+                         "partialExport": data.get("partialExport") is True,
                          "defaultProfileId": data["profileId"], "sessionCount": data["indexCount"],
                          "profiles": [{"profileId": data["profileId"], "sessionCount": data["indexCount"]}]})
         for number, row in enumerate(sorted(rows, key=lambda row: row["key"]), 1):
@@ -109,6 +110,7 @@ class AccountTransfers:
             raise SyncError("迁移包工作区不匹配，请重新选择来源。")
         return {**identity, "accountId": row["accountId"], "profileId": row["defaultProfileId"],
                 "label": key, "sessionCount": row["sessionCount"], "newestSessionIso": row["createdAt"],
+                "partialExport": row["partialExport"],
                 "health": {"ok": True, "invalidIndexes": [], "missingTranscripts": [],
                            "invalidTranscripts": []}}
 
@@ -172,22 +174,31 @@ class AccountTransfers:
         return root, data, mapping, project_paths, ref, scope
 
     def preview(self, source_key=None, target_key=None, source_profile=None, target_profile=None,
-                include_global=True, mappings=None, mode="mirror"):
+                include_global=True, mappings=None, mode="mirror", selected_indexes=None):
+        if selected_indexes is not None and (
+                mode != "merge" or not source_key or source_key.startswith("package:")):
+            raise SyncError("请选择本机来源账号并使用合并模式，才能限定会话范围。")
         if source_key and source_key.startswith("package:"):
             with self.lock, tempfile.TemporaryDirectory(dir=self.state_dir, prefix=".preview-") as folder:
                 return self._preview(source_key, target_key, source_profile, target_profile, include_global,
-                                     mappings, mode, Path(folder))
+                                     mappings, mode, Path(folder), None)
         return self._preview(source_key, target_key, source_profile, target_profile, include_global,
-                             mappings, mode, None)
+                             mappings, mode, None, selected_indexes)
 
     def _preview(self, source_key, target_key, source_profile, target_profile, include_global,
-                 mappings, mode, index_dir):
+                 mappings, mode, index_dir, selected_indexes):
         if mode not in ("mirror", "merge"):
             raise SyncError("请选择合并或镜像模式。")
         rows = self.accounts()
         source_default, target_default = default_selections(self.catalog, rows=rows)
         source_key = source_key or source_default
         target_key = target_key or target_default
+        choices = []
+        if source_key and not source_key.startswith("package:"):
+            source_layout, workspace = self.catalog.resolve(source_key, source_profile, rows=rows)
+            source = workspace.select_indexes(selected_indexes)
+            selected_indexes = list(source.selected_indexes) if source.selected_indexes is not None else None
+            choices = source_sessions(source_layout, workspace)
         empty = {"sessions": [], "changed": False, "counts": dict.fromkeys(
             ["all", "added", "updated", "deleted", "unchanged", "branchChanged", "retained", "targetAhead"], 0)}
         if not source_key or not target_key:
@@ -196,7 +207,6 @@ class AccountTransfers:
                 if source_key.startswith("package:"):
                     source_summary = self.package_summary(source_key, source_profile, rows)
                 else:
-                    source_layout, source = self.catalog.resolve(source_key, source_profile, rows=rows)
                     source_summary = profile_summary(source_layout, source)
                     source_summary.update(self.identity(source_key, rows))
                     scope = account_context(source_layout, source)
@@ -209,6 +219,7 @@ class AccountTransfers:
             if not any(not row.get("isPackage") for row in rows):
                 message = "请先在 Claude Desktop 登录并创建一次 Code 会话。"
             return {"accounts": rows, "source": source_summary, "target": target_summary, "plan": empty,
+                    "selectedIndexes": selected_indexes, "sourceSessions": choices,
                     "planId": None, "context": scope, "blockers": [message], "generatedAt": iso_now(),
                     "includeGlobal": include_global, "mode": mode}
         target_layout, target = self.catalog.resolve(target_key, target_profile, rows=rows)
@@ -233,15 +244,14 @@ class AccountTransfers:
                         "includeGlobal": include_global, "hasGlobal": issue.has_global, "generatedAt": iso_now(),
                         "selectedIndexes": None, "sourceSessions": []}
             source_layout = None
-            incoming = index_hashes(source.session_dir)
+            incoming = source.index_hashes()
             fingerprint = file_sha256(root / "manifest.json")
             inventory = inspect_files(home=target_layout.projects_dir.parent, root=root, data=data,
                                       paths=paths, mapping=mapping, include_global=include_global, work=index_dir)
             memory, payload = inventory.memory, inventory.payload
             has_global = any(record["path"].startswith("global/") for record in data["files"])
         else:
-            source_layout, source = self.catalog.resolve(source_key, source_profile, rows=rows)
-            incoming = index_hashes(source.session_dir)
+            incoming = source.index_hashes()
             source_summary = profile_summary(source_layout, source)
             scope = account_context(source_layout, source)
             roots = scope.pop("projectRoots", [])
@@ -251,7 +261,7 @@ class AccountTransfers:
         target_summary = profile_summary(target_layout, target)
         target_summary.update(self.identity(target_key, rows))
         plan = detailed_plan(source, target, delete=mode == "mirror")
-        if index_hashes(target.session_dir) != before or index_hashes(source.session_dir) != incoming:
+        if index_hashes(target.session_dir) != before or source.index_hashes() != incoming:
             raise SyncError("比较过程中会话已改变，请刷新比较。")
         blockers = []
         invalid = retained_issues(plan, target_summary["health"])
@@ -269,7 +279,8 @@ class AccountTransfers:
         plan_id = uuid.uuid4().hex
         params = {"source_key": source_key, "target_key": target_key, "source_profile": source.profile_id,
                   "target_profile": target.profile_id, "include_global": include_global,
-                  "mappings": dict(mappings or {}), "mode": mode}
+                  "mappings": dict(mappings or {}), "mode": mode,
+                  "selected_indexes": selected_indexes.copy() if selected_indexes is not None else None}
         target_signature = plan_signature(context_signature(target_layout, target), memory, payload)
         with self.lock:
             self.plans[plan_id] = {"params": params, "fingerprint": fingerprint, "incoming": incoming,
@@ -277,6 +288,7 @@ class AccountTransfers:
             if len(self.plans) > 128:
                 self.plans.pop(next(iter(self.plans)))
         return {"accounts": rows, "source": source_summary, "target": target_summary,
+                "selectedIndexes": selected_indexes, "sourceSessions": choices,
                 "plan": plan, "planId": plan_id, "context": scope, "mode": mode,
                 "projectMappings": paths, "missingPaths": missing_paths, "blockers": blockers,
                 "generatedAt": iso_now(), "includeGlobal": include_global, "memoryPlan": memory,
@@ -305,6 +317,7 @@ class AccountTransfers:
                 or current["targetFingerprint"] != reviewed["targetFingerprint"] or current["blockers"]):
             raise SyncError("账号数据自比较后已改变，请刷新差异再同步。")
         source_layout, source = self.catalog.resolve(params["source_key"], params["source_profile"])
+        source = source.select_indexes(params["selected_indexes"])
         before_context = account_context(source_layout, source)
         result = run_sync_workflow(target_layout, source, target, progress=progress, settle_delay=settle_delay,
                                    delete=params["mode"] == "mirror", expected_source=reviewed["incoming"],

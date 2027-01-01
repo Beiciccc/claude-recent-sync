@@ -5,6 +5,7 @@ import {
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { apiRequest, countChanges, emptySelection, previewUrl, selectionForJob, terminalStatuses, uploadPackage } from "./api.js";
 import { accountName, formatDate, formatRelative } from "./format.js";
+import ScopeDialog from "./ScopeDialog";
 import HistoryView from "./HistoryView";
 import { EmailDialog, PackageDialog, RestoreDialog, SettingsView } from "./Preferences";
 import Storage, { RemoveDialog } from "./Storage";
@@ -142,10 +143,13 @@ export default function App() {
     setRefreshing(true);
     setError("");
     try {
-      const payload = await apiRequest(previewUrl(next), { signal: request.signal });
+      const useBody = next.selectedIndexes != null || Object.keys(next.mappings).length > 0;
+      const payload = useBody
+        ? await apiRequest("/api/preview", { method: "POST", token: state.csrfToken, body: next, signal: request.signal })
+        : await apiRequest(previewUrl(next), { signal: request.signal });
       if (request.signal.aborted) return;
       setState(payload);
-      setSelection({ ...next, source: payload.source?.accountKey || null, sourceProfile: payload.source?.profileId || null,
+      setSelection({ ...next, selectedIndexes: payload.selectedIndexes ?? null, source: payload.source?.accountKey || null, sourceProfile: payload.source?.profileId || null,
         target: payload.target?.accountKey || null, targetProfile: payload.target?.profileId || null });
       setMappingDraft(false);
       setDirty(false);
@@ -296,12 +300,13 @@ export default function App() {
   }
   function showExport() {
     setDrawerOpen(false);
-    setDialog({ type: "package", mode: "export", source: state.source });
+    setDialog({ type: "package", mode: "export", source: state.source, selectedIndexes: state.selectedIndexes });
   }
   async function runPackage(password, includeGlobal) {
     if (dialog.mode === "export") {
       return submit("/api/packages/export", {
         source: dialog.source.accountKey, sourceProfile: dialog.source.profileId, password, includeGlobal,
+        selectedIndexes: dialog.selectedIndexes,
       }, "export", { reportHere: false });
     }
     if (requestLock.current) return;
@@ -357,7 +362,8 @@ export default function App() {
   const offline = task.connectionError || error.includes("本机服务");
   const usePackage = (key) => {
     navigate("sync");
-    loadState({ ...selection, source: key, sourceProfile: null, includeGlobal: false, mappings: {} });
+    loadState({ ...selection, source: key, sourceProfile: null, includeGlobal: false,
+      mappings: {}, selectedIndexes: null, mode: "merge" });
   };
 
   return <div className={`app-shell ${sidebarCollapsed ? "sidebar-collapsed" : ""} ${drawerOpen ? "drawer-open" : ""}`}>
@@ -454,6 +460,7 @@ export default function App() {
           {!task.active && <IconButton label="关闭任务提示" onClick={task.hide}><X size={14} /></IconButton>}
         </div>}
         {view === "sync" && <SyncView snapshot={state} selection={selection} onSelection={loadState} onDraft={editMappings}
+          onScope={() => setDialog({ type: "scope", snapshot: state })}
           onEmail={(account) => setDialog({ type: "email", account })} onInspect={(account) => setDialog({ type: "health", account })}
           onReview={(snapshot) => setDialog({ type: "review", snapshot })} onImport={showImport} onExport={showExport}
           onRefresh={refresh} loading={refreshing} busy={busy} dirty={dirty} mappingDraft={mappingDraft} error={error} />}
@@ -470,6 +477,11 @@ export default function App() {
     </div>
     {showProgress && <TaskDialog task={task}
       retryImport={retryFile?.jobId === task.job.id ? () => openUpload(retryFile) : null} />}
+    {dialog?.type === "scope" && <ScopeDialog snapshot={dialog.snapshot} onClose={closeDialog}
+      onApply={(selectedIndexes) => {
+        setDialog(null);
+        loadState({ ...selection, selectedIndexes, mode: selectedIndexes ? "merge" : selection.mode });
+      }} />}
     {dialog?.type === "review" && <SyncReview snapshot={dialog.snapshot} onClose={closeDialog} onConfirm={startSync} pending={pending} />}
     {dialog?.type === "health" && <HealthDialog account={dialog.account} pending={pending} onClose={closeDialog} onCheck={() =>
       submit("/api/check", { accountKey: dialog.account.accountKey, profileId: dialog.account.profileId }, "check")} />}
@@ -482,7 +494,7 @@ export default function App() {
     {dialog?.type === "remove" && <RemoveDialog item={dialog.item} accounts={state.accounts} pending={pending}
       onClose={closeDialog} onConfirm={() => submit("/api/storage/remove", { id: dialog.item.id }, "cleanup")} />}
     {dialog?.type === "automatic" && <Dialog title="开启换号自动同步？" onClose={closeDialog} pending={pending}>
-      <p className="review-info">普通模式切换登录账号后，将上一个账号的会话入口合并到新账号。目标独有入口会保留，同名入口可能被覆盖。</p>
+      <p className="review-info">普通模式切换登录账号后，将上一个账号的会话入口合并到新账号。目标独有入口会保留，相同 ID 的入口可能被覆盖。</p>
       <p className="dialog-note">工作区不明确、目标有更新进度或相关会话仍在运行时，会跳过本次同步。实际写入前会自动备份。</p>
       <div className="dialog-actions">
         <button className="secondary-button" type="button" data-autofocus disabled={pending} onClick={closeDialog}>取消</button>

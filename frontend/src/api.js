@@ -40,17 +40,17 @@ export function previewUrl(selection) {
 export function emptySelection() {
   // The GUI always requests an explicit strategy. Older HTTP clients still default to mirror.
   return { source: null, sourceProfile: null, target: null, targetProfile: null,
-    includeGlobal: false, mode: "merge", mappings: {} };
+    includeGlobal: false, mode: "merge", mappings: {}, selectedIndexes: null };
 }
 
 export function selectionForJob(selection, job) {
   if (job.status !== "success") return selection;
   const result = job.result || {};
   if (job.operation === "import" && result.sourceAccountKey) {
-    return { ...selection, source: result.sourceAccountKey, sourceProfile: null, mappings: {}, includeGlobal: false };
+    return { ...selection, source: result.sourceAccountKey, sourceProfile: null, mappings: {}, includeGlobal: false, selectedIndexes: null, mode: "merge" };
   }
   if (job.operation === "cleanup" && result.removedAccountKey && result.removedAccountKey === selection.source) {
-    return { ...selection, source: null, sourceProfile: null, mappings: {}, includeGlobal: false };
+    return { ...selection, source: null, sourceProfile: null, mappings: {}, includeGlobal: false, selectedIndexes: null, mode: "merge" };
   }
   return selection;
 }
