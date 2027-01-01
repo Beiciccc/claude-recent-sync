@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.5.1
+
+- **换号自检**　从当前普通模式账号出发，只读检查各目标工作区可接续的会话、旧分支和共享记忆。
+- **自动合并**　保留目标较新的同一分支或明确接续的后续分支，单独报告失联或冲突入口，继续合并其余可用会话。连续换号和新账号工作区延迟出现时会重新核对。
+- **结果核验**　运行记录显示接续数量、较新目标、旧分支和记忆校验结果。文件可用性不保证模型能回忆所有旧消息。
+
+The dashboard adds a read-only switch check. The watcher preserves newer continuations, separates unresolved entries from safe changes, rechecks the login before committing, and verifies linked transcripts and shared memory after the switch. Manual merge, mirror and package formats are unchanged.
+
 ## 0.5.0
 
 [简体中文使用说明](docs/README.zh-CN.md) · [English guide](README.md)

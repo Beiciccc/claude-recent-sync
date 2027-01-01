@@ -4,7 +4,7 @@
 [![Python 3.9+](https://img.shields.io/badge/Python-3.9%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-d97757.svg)](LICENSE)
 
-[简体中文](docs/README.zh-CN.md) · [Changes in 0.5.0](CHANGELOG.md)
+[简体中文](docs/README.zh-CN.md) · [Changes in 0.5.1](CHANGELOG.md)
 
 Move **Claude Desktop Code** sessions between local accounts or continue selected projects on another Mac. Preview the destination before writing, inspect branch changes and restore from a backup if needed.
 
@@ -38,7 +38,7 @@ open "$HOME/Applications/Claude Recent Sync.app"
 
 The app opens the [local dashboard](http://127.0.0.1:47631) in a browser. The installer stages the application on the destination volume, verifies its assets and ad-hoc signature, and then replaces a recognized installation. To select a Python interpreter, use `PYTHON_BIN=/path/to/python3 ./scripts/install-macos-app.sh`.
 
-To upgrade an existing checkout, finish any active tasks, run `git pull --ff-only` and run the installer again. If the launcher detects an earlier service still running, sign out of macOS and sign back in, then open the app. Reload any old browser tabs and check for **v0.5.0** in the sidebar.
+To upgrade an existing checkout, finish any active tasks, run `git pull --ff-only` and run the installer again. If the launcher detects an earlier service still running, sign out of macOS and sign back in, then open the app. Reload any old browser tabs and check for **v0.5.1** in the sidebar.
 
 ## Transfer on one Mac
 
@@ -62,7 +62,20 @@ You can exclude problematic source entries in the picker. A manual local merge c
 
 The app reads exact account UUID and email pairs from local CLI metadata and known configuration backups. It stores labels in `~/.claude/claude-recent-sync/account-emails.json`. Click the pencil to set or clear a display label. Labels do not change the login or the underlying destination. Ordinary `Claude` and third-party `Claude-3p` deployments remain separate even for the same email address.
 
-Ordinary-mode automatic merging and launch at login are optional, both off by default. When enabled, the watcher establishes the current login as its starting point. It requires a stable switch while running and an unambiguous workspace. It retains target-only entries and skips an automatic write if newer target progress or a conflict requires review. Check **运行记录** for details. Launch at login starts the background service without opening a browser.
+### Check before switching
+
+Click **换号自检** on the sync page. This read-only check uses the currently signed-in ordinary account, independently of the manual picker. It estimates coverage for each local destination, shows unavailable entries and prior branches, and checks shared memory. It works with automatic merging turned off.
+
+![A read-only account switch check using sample accounts](docs/switch-check.png)
+
+1. Enable automatic merging under **设置**. Launch at login starts the background service and is a separate option. Both are off by default for a new installation.
+2. Finish ongoing work. Leave the service running when you switch Claude Desktop logins. It requires two consistent observations of the destination. If a new account has no workspace yet, open Code while the watcher waits for up to 45 seconds.
+3. Check **运行记录** for the outcome. Automatic merges retain target-only entries and protect newer progress on the same transcript. A newer continuation can satisfy an older entry when it explicitly lists that earlier branch. Unavailable source entries, existing unlinked targets and unresolved branches are reported separately. Independent eligible entries can still move.
+4. Reopen the existing Code session for conversation history. A fresh session in the same project can use shared project memory without inheriting the earlier conversation.
+
+The service stops automatic writes for ambiguous workspaces, corrupt records, an unusable source or an intervening login change. On restart it establishes a fresh baseline and does not replay an offline switch. Memory verification compares the associated shared memory files and an existing global `CLAUDE.md` on the same Mac. It does not transfer credentials, running processes or unsaved state.
+
+File availability cannot guarantee model recall. Long conversations can be compacted and [Claude Code project memory](https://code.claude.com/docs/en/memory) has loading limits. Claude.ai account memory has a [separate official import and export workflow](https://support.claude.com/en/articles/12123587-import-and-export-your-memory-from-claude).
 
 ## Move to another Mac
 
