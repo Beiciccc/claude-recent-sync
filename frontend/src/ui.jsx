@@ -133,3 +133,14 @@ export function Dialog({ title, onClose, children, pending, name = "", label = t
     </div>
   );
 }
+
+// Keep the domain and the end of a long username visible when two accounts
+// share the same prefix. The accessible name and title retain the whole address.
+export function Address({ name }) {
+  const at = name?.lastIndexOf("@") ?? -1;
+  if (at < 1) return name;
+  const split = at > 12 ? at - 5 : at;
+  return <span className="address" title={name}>
+    <span>{name.slice(0, split)}</span><span>{name.slice(split)}</span>
+  </span>;
+}

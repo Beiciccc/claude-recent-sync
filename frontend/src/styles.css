@@ -397,7 +397,7 @@ code {
 }
 
 /* Collapsed desktop sidebar: an icon rail, as on claude.ai. */
-@media (min-width: 901px) {
+@media (min-width: 1001px) {
   .sidebar-collapsed .sidebar {
     padding: 10px 8px 12px;
     align-items: center;
@@ -850,41 +850,9 @@ code {
   background: var(--bg-000);
 }
 
-.mapping-panel summary {
-  min-height: 46px;
-  padding: 0 14px;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  cursor: pointer;
-  font-size: 13.5px;
-  font-weight: 600;
-  list-style: none;
-}
-
-.mapping-panel summary::-webkit-details-marker {
-  display: none;
-}
-
 .mapping-chevron {
   color: var(--text-400);
-  transform: rotate(-90deg);
   transition: transform 150ms ease;
-}
-
-.mapping-panel[open] .mapping-chevron {
-  transform: none;
-}
-
-.mapping-panel summary span {
-  margin-left: auto;
-  color: var(--text-400);
-  font-size: 12.5px;
-  font-weight: 400;
-}
-
-.mapping-panel summary .mapping-warning {
-  color: var(--warning);
 }
 
 .mapping-row {
@@ -1602,7 +1570,7 @@ code {
   animation: fade 160ms ease;
 }
 
-@media (min-width: 901px) {
+@media (min-width: 1001px) {
   .toast {
     left: calc(50% + var(--sidebar-current) / 2);
   }
@@ -1644,7 +1612,7 @@ code {
 
 /* ---------- Responsive ---------- */
 
-@media (max-width: 900px) {
+@media (max-width: 1000px) {
   .app-shell,
   .app-shell.sidebar-collapsed {
     grid-template-columns: minmax(0, 1fr);

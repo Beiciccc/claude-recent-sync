@@ -209,7 +209,7 @@ export default function App() {
   }, [sidebarCollapsed]);
 
   useEffect(() => {
-    const narrow = window.matchMedia("(max-width: 900px)");
+    const narrow = window.matchMedia("(max-width: 1000px)");
     const onChange = (event) => {
       if (event.matches) return;
       const hadFocus = sidebarRef.current?.contains(document.activeElement);
@@ -236,7 +236,7 @@ export default function App() {
     if (!drawerOpen) {
       if (drawerWasOpen.current) {
         drawerWasOpen.current = false;
-        if (window.matchMedia("(max-width: 900px)").matches && !document.querySelector(".modal-backdrop")) {
+        if (window.matchMedia("(max-width: 1000px)").matches && !document.querySelector(".modal-backdrop")) {
           menuButton.current?.focus();
         }
       }

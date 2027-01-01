@@ -72,3 +72,8 @@
   .task-banner { padding-right: 4px; }
   .task-banner button:not(.icon-button) { font-size: 12px; padding: 9px; gap: 6px; }
 }
+.address { display: flex; max-width: 100%; min-width: 0; direction: ltr; unicode-bidi: isolate; }
+.address > span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.address > span:last-child { flex: none; max-width: 61%; }
+.settings-error, .job-error, .dialog-meta, .form-error, .error-banner, .progress-step span, .callout { overflow-wrap: anywhere; }
+.error-banner > span, .progress-step > div { min-width: 0; }

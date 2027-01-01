@@ -94,8 +94,6 @@ export function EmailDialog({ account, token, onClose, onSaved }) {
   const [email, setEmail] = useState(account.email || "");
   const [pending, setPending] = useState(false);
   const [error, setError] = useState(null);
-  const dialog = useRef(null);
-  useDialogFocus(dialog, () => { if (!pending) onClose(); });
   const save = async (value) => {
     setPending(true);
     setError(null);
@@ -106,12 +104,8 @@ export function EmailDialog({ account, token, onClose, onSaved }) {
     } catch (err) { setError(err.message); }
     finally { setPending(false); }
   };
-  return <div className="modal-backdrop">
-    <form className="dialog form-dialog email-dialog" role="dialog" aria-modal="true" aria-label="账号邮箱" ref={dialog} tabIndex={-1}
-      onSubmit={(event) => { event.preventDefault(); save(email.trim()); }}>
-      <div className="form-dialog-heading"><h2>账号邮箱</h2>
-        <IconButton label="关闭" disabled={pending} onClick={onClose}><X size={18} /></IconButton>
-      </div>
+  return <Dialog title="账号邮箱" onClose={onClose} pending={pending} name="email-dialog">
+    <form onSubmit={(event) => { event.preventDefault(); save(email.trim()); }}>
       <p className="dialog-meta">{account.displayName} · {account.modeLabel} · {account.sessionCount} 个会话</p>
       <label className="field-label">邮箱地址
         <div className="input-field"><Mail size={16} />
@@ -130,7 +124,7 @@ export function EmailDialog({ account, token, onClose, onSaved }) {
         </button>
       </div>
     </form>
-  </div>;
+  </Dialog>;
 }
 
 export function RestoreDialog({ backup, targetName, onCancel, onConfirm, pending }) {

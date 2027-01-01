@@ -7,7 +7,7 @@ import { useState } from "react";
 import Comparison from "./Comparison";
 import { countChanges } from "./api.js";
 import { accountName, formatDate, formatRelative, healthCount, modeName, shortId } from "./format.js";
-import { Avatar, Dialog, IconButton } from "./ui";
+import { Address, Avatar, Dialog, IconButton } from "./ui";
 import "./sync.css";
 
 function Picker({ side, snapshot, selection, onSelect, onEmail, onInspect, disabled, loading }) {
@@ -52,7 +52,7 @@ function Picker({ side, snapshot, selection, onSelect, onEmail, onInspect, disab
     <label className={`identity-picker ${!selected ? "unselected" : ""}`} title={name || undefined}>
       {selected ? <Avatar label={name} /> : <span className="avatar avatar-missing"><UserRoundPlus size={17} /></span>}
       <span className="picker-name">
-        <b>{name || `选择${title}账号`}</b>
+        <b>{name ? <Address name={name} /> : `选择${title}账号`}</b>
         <span>{!selected ? (hasAccounts ? source ? "从本机账号或迁移包中选择" : "选择接收会话的工作区" : "暂未发现本机账号") : <>
           {selected.modeLabel}
           {selected.isLoggedIn && <em>当前登录</em>}
@@ -93,7 +93,7 @@ function Welcome({ snapshot, selection, onSelect, onImport, onRefresh, onExport,
   const needsTarget = Boolean(selection.source && !target);
   const local = snapshot.accounts.filter((item) => !item.isPackage);
   const options = snapshot.accounts.filter((item) => needsTarget ? !item.isPackage :
-    (item.key !== target || item.profiles.length > 1) && item.sessionCount > 0);
+    (item.key !== target || item.profiles.filter((p) => p.sessionCount).length > 1) && item.sessionCount > 0);
   if (!local.length) return <section className="welcome-guide">
     <div className="welcome-illustration"><FolderInput size={26} /></div>
     <div><h2>连接本机 Claude Desktop</h2>
@@ -121,12 +121,13 @@ function Welcome({ snapshot, selection, onSelect, onImport, onRefresh, onExport,
     <div className="quick-options">
       {options.map((row) => {
         const last = Math.max(...row.profiles.map((p) => p.newestSessionMtime || 0));
-        return <button type="button" key={row.key} className="quick-choice" disabled={disabled}
+        const duplicate = row.email && snapshot.accounts.filter((other) => other.email === row.email).length > 1;
+        return <button type="button" key={row.key} className="quick-choice" disabled={disabled} title={row.displayName}
           onClick={() => onSelect(needsTarget ? "target" : "source", row.key)}>
           {row.isPackage ? <span className="avatar"><PackageOpen size={15} /></span> : <Avatar label={row.displayName} />}
           <span className="choice-details">
-            <strong>{row.displayName}</strong>
-            <small>{row.modeLabel} · {row.isPackage ? formatDate(row.createdAt) : row.profiles.length + " 个工作区"}
+            <strong><Address name={row.displayName} /></strong>
+            <small>{row.modeLabel} · {duplicate && shortId(row.accountId) + " · "}{row.isPackage ? formatDate(row.createdAt) : row.profiles.length + " 个工作区"}
               {row.key === target && " · 当前目标"}</small>
           </span>
           <span className="choice-count">{row.sessionCount} 个会话<small>{last > 0 ? formatRelative(last * 1000) : ""}</small></span>
