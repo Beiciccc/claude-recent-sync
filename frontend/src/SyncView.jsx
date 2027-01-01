@@ -100,6 +100,7 @@ function Welcome({ snapshot, selection, onSelect, onImport, onRefresh, onExport,
   const needsTarget = Boolean(selection.source && !target);
   const local = snapshot.accounts.filter((item) => !item.isPackage);
   const options = workspaceOptions(snapshot.accounts, selection, needsTarget);
+  const tones = new Map(snapshot.accounts.map((row, index) => [row.key, index % 4]));
   if (!local.length) return <section className="welcome-guide">
     <div className="welcome-illustration"><FolderInput size={26} /></div>
     <div><h2>连接本机 Claude Desktop</h2>
@@ -127,7 +128,7 @@ function Welcome({ snapshot, selection, onSelect, onImport, onRefresh, onExport,
       {options.map(({ account: row, profile }) => {
         const last = profile.newestSessionMtime || 0;
         const duplicate = row.email && snapshot.accounts.filter((other) => other.email === row.email).length > 1;
-        return <button type="button" key={JSON.stringify([row.key, profile.profileId])} className="quick-choice"
+        return <button type="button" key={JSON.stringify([row.key, profile.profileId])} className="quick-choice" data-tone={tones.get(row.key)}
           disabled={disabled} title={row.displayName + " · " + profile.profileId}
           onClick={() => onSelect(needsTarget ? "target" : "source", row.key, false, profile.profileId)}>
           {row.isPackage ? <span className="avatar"><PackageOpen size={15} /></span> : <Avatar label={row.displayName} />}
@@ -299,7 +300,8 @@ export default function SyncView({ snapshot, selection, onSelection, onDraft, on
         <div className="transfer-direction">
           {paired && !fromPackage ?
             <IconButton className="swap-button" label="交换来源和目标" onClick={swap} disabled={locked || same}>
-              <ArrowLeftRight size={16} />
+              <ArrowRight className="to-target" size={16} />
+              <ArrowLeftRight className="can-swap" size={16} />
             </IconButton> :
             <span className="direction-symbol" aria-label="从来源到目标" role="img"><ArrowRight size={17} /><ArrowDown size={17} /></span>}
         </div>
@@ -316,7 +318,10 @@ export default function SyncView({ snapshot, selection, onSelection, onDraft, on
                 {label}
               </button>)}
           </div>
-          <span className={merge ? "" : "mirror-warning"}>{snapshot.selectedIndexes ? "仅合并已选会话，其他入口保持不变" : merge ? "保留目标独有入口，同一会话以来源为准" : "移除目标独有入口，列表与来源一致"}</span>
+          <span className={merge ? "" : "mirror-warning"}>
+            {snapshot.selectedIndexes ? "仅合并已选会话" : merge ? "保留目标独有入口" : "移除目标独有入口"}
+            {!dirty && !snapshot.blockers.length && <span className="projected-count">同步后 {target.sessionCount + counts.added - counts.deleted} 个会话</span>}
+          </span>
         </div>
         <button className="send-button" type="button" disabled={locked || dirty || !snapshot.planId || !!snapshot.blockers.length}
           onClick={() => changes ? onReview(snapshot) : onRefresh()}>

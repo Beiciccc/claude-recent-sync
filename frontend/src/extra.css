@@ -11,7 +11,7 @@
   border-radius: 10px;
   margin-bottom: 14px;
   padding-right: 10px;
-  color: var(--info);
+  color: var(--text-200);
 }
 .task-banner button:not(.icon-button) { background: transparent; border: 0; padding: 12px; flex: 1; flex-wrap: wrap; font-size: 13px; }
 .task-details { margin-left: auto; gap: 4px; }
@@ -74,7 +74,7 @@
 }
 .address { display: flex; max-width: 100%; min-width: 0; direction: ltr; unicode-bidi: isolate; }
 .address > span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
-.address > span:last-child { flex: none; max-width: 61%; }
+.address > span:last-child { flex: none; max-width: calc(100% - 5ch); }
 .settings-error, .job-error, .dialog-meta, .form-error, .error-banner, .progress-step span, .callout { overflow-wrap: anywhere; }
 .error-banner > span, .progress-step > div { min-width: 0; }
 .restore-dialog.form-dialog { width: min(510px, 100%); }
@@ -96,3 +96,5 @@
 .service-change { display: flex; align-items: center; flex-wrap: wrap; margin: 0 0 16px; gap: 8px; padding: 10px 14px; border-radius: 12px; color: var(--warning); background: var(--warning-soft); font-size: 13px; }
 .service-change > span { flex: 1; min-width: min(15em,80%); }
 .service-change .secondary-button { min-height: 30px; font-size: 12.5px; }
+
+.task-banner button > svg { color: var(--info); }

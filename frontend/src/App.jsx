@@ -127,10 +127,15 @@ export default function App() {
     },
   });
   const busy = task.active || pending || service.versionChanged;
+  const hasSnapshot = state !== null;
+  // Keep event-driven refreshes on the latest selection without re-running
+  // an initial load every time a picker (or a background task) changes.
+  const refreshCurrent = useRef(refresh);
+  refreshCurrent.current = refresh;
   useEffect(() => {
     if (!refreshQueued || busy || modalOpen || mappingDraft || refreshing || service.offline) return;
     setRefreshQueued(false);
-    refresh();
+    refreshCurrent.current();
   }, [refreshQueued, busy, modalOpen, mappingDraft, refreshing, service.offline]);
 
   function navigate(id, eventId = null) {
@@ -218,8 +223,7 @@ export default function App() {
   }
 
   useEffect(() => {
-    loadState();
-    loadHistory(view !== "history");
+    refreshCurrent.current();
     const onPop = () => { setView(selectedView()); setDrawerOpen(false); };
     const onStorage = (event) => {
       if (event.key === THEME_KEY) setTheme(normalizeTheme(event.newValue));
@@ -272,7 +276,7 @@ export default function App() {
     if (mainRef.current) mainRef.current.inert = drawerOpen || modalOpen;
     if (sidebarRef.current) sidebarRef.current.inert = modalOpen;
     document.documentElement.classList.toggle("drawer-lock", drawerOpen || modalOpen);
-  }, [drawerOpen, modalOpen, state === null]);
+  }, [drawerOpen, modalOpen, hasSnapshot]);
 
   useEffect(() => {
     if (!drawerOpen) {
@@ -493,7 +497,7 @@ export default function App() {
         </div>
       </header>
       <main className="workspace">
-        <div className="page-intro">
+        <div className={`page-intro ${view === "sync" && state.source && state.target ? "is-paired" : ""}`}>
           <h1 tabIndex={-1}>{page.label}</h1>
           <p>{page.intro}</p>
         </div>

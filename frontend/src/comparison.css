@@ -229,7 +229,7 @@
   .cmp-difference th span { display: block; margin: 0; }
 }
 
-@media (max-width: 650px), (min-width: 901px) and (max-width: 980px) {
+@media (max-width: 650px) {
   .crs-compare { --cmp-pad: 13px; }
   .cmp-head { flex-wrap: wrap; padding-bottom: 4px; border: 0; }
   .cmp-head [role="tablist"] { width: 100%; gap: 16px; border-bottom: 1px solid var(--border-100); }

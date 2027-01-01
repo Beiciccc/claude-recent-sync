@@ -240,6 +240,68 @@ try {
     await dialog.getByText(/会话 ID.*missing-ideas/).waitFor();
     await audit("unresolved retained records are warnings, not silent successes");
   });
+  await session("default", 1200, 800, "light", async ({ page, base, btn, label, audit, dialog }) => {
+    const second = await page.context().newPage();
+    await second.goto(base);
+    await second.locator(".workspace").waitFor();
+    const first = page;
+    const wake = async () => {
+      await first.bringToFront();
+      await first.evaluate(() => window.dispatchEvent(new Event("focus")));
+    };
+    await wake();
+    await label("来源账号").selectOption("Claude/lin");
+    await page.locator(".cmp-sessions summary").first().waitFor();
+    await second.bringToFront();
+    await second.getByLabel("来源账号", { exact: true }).selectOption("Claude/lin");
+    await second.getByRole("button", { name: "编辑来源邮箱" }).click();
+    const longName = "shared.research-team.very-long-address.for-testing-2027@example.com";
+    await second.getByLabel("邮箱地址", { exact: true }).fill(longName);
+    await second.getByRole("button", { name: "保存邮箱" }).click();
+    await second.locator(".picker-source .picker-name b").filter({ hasText: longName }).waitFor();
+    await wake();
+    await page.locator(".picker-source .picker-name b").filter({ hasText: longName }).waitFor();
+    await page.setViewportSize({ width: 320, height: 500 });
+    await page.locator(".send-button").click();
+    await dialog.getByText(longName, { exact: true }).waitFor();
+    assert.equal(await dialog.evaluate((element) => element.scrollTop), 0);
+    await audit("small-window review starts at the account identities");
+    await btn("取消").click();
+    await page.setViewportSize({ width: 1200, height: 800 });
+    await second.bringToFront();
+    await second.locator(".send-button").click();
+    await second.getByRole("button", { name: "确认合并" }).click();
+    await second.getByRole("button", { name: "在后台继续" }).waitFor();
+    await wake();
+    await page.locator(".task-banner").getByText("进行中").waitFor();
+    await page.locator(".task-banner").getByText("已完成").waitFor({ timeout: 16000 });
+    assert.equal(await label("来源账号").inputValue(), "Claude/lin");
+    assert.equal(await label("目标账号").inputValue(), "Claude/me");
+    await second.close();
+    await audit("two windows track the same operation without replacing selections");
+    // Simulate a loopback service restart, then an installed version change.
+    let status = "offline";
+    await page.route("**/api/activity", async (route) => {
+      if (status === "offline") return route.abort();
+      const response = await route.fetch();
+      const body = await response.json();
+      if (status === "version") body.version = "99.0.0";
+      if (status === "restart") body.serverId = "new-instance";
+      return route.fulfill({ response, json: body });
+    });
+    await wake();
+    await page.locator(".local-status.offline").waitFor();
+    status = "restart";
+    const reloaded = page.waitForResponse((reply) => reply.url().includes("/api/state?"));
+    await wake();
+    await reloaded;
+    await page.locator(".local-status.offline").waitFor({ state: "hidden" });
+    status = "version";
+    await wake();
+    await btn("重新载入").waitFor();
+    assert.equal(await page.locator(".send-button").isDisabled(), true);
+    await audit("service recovery and upgrade notice");
+  });
   await session("single", 390, 844, "dark", async ({ page, btn, audit }) => {
     await page.locator(".welcome-guide").waitFor();
     await audit("one local account");
