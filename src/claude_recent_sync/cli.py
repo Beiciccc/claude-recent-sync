@@ -144,6 +144,10 @@ class TranscriptCheck:
     reason: str | None = None
     line: int | None = None
     sampled: bool = False
+    # Auto-merge needs evidence of a dialogue. Preserve the generic record
+    # checker for migration files, including older and auxiliary JSONL formats.
+    conversation_issue: str | None = None
+    only_api_errors: bool = False
 
 
 def file_stamp(info: os.stat_result) -> tuple[int, ...]:
@@ -159,17 +163,20 @@ def _reject_constant(value: str) -> None:
 _JSON_DECODER = json.JSONDecoder(parse_constant=_reject_constant)
 
 
-def _record_error(raw: bytes) -> str | None:
+def _decode_record(raw: bytes) -> tuple[dict | None, str | None]:
     try:
         record = _JSON_DECODER.decode(raw.decode("utf-8"))
     except (ValueError, RecursionError):
-        return "invalid_json"
-    return None if isinstance(record, dict) and record else "invalid_record"
+        return None, "invalid_json"
+    if not isinstance(record, dict) or not record:
+        return None, "invalid_record"
+    return record, None
 
 
-def _check_records(stream: BinaryIO, *, sample: bool) -> TranscriptCheck:
+def _check_records(stream: BinaryIO, *, sample: bool, identifier: str) -> TranscriptCheck:
     digest = hashlib.sha256()
-    seen_record = False
+    seen_record = typed = dialogue = has_id = matches_id = False
+    answer = api_error = False
     for number, raw in enumerate(iter(lambda: stream.readline(MAX_TRANSCRIPT_LINE_BYTES + 1), b""), 1):
         if not sample:
             digest.update(raw)
@@ -181,7 +188,24 @@ def _check_records(stream: BinaryIO, *, sample: bool) -> TranscriptCheck:
             if not raw or raw.isspace():
                 continue
             seen_record = True
-            reason = _record_error(raw)
+            record, reason = _decode_record(raw)
+            if record and not sample:
+                kind = record.get("type") or record.get("role")
+                message = record.get("message")
+                if isinstance(message, dict) and not kind:
+                    kind = message.get("role")
+                typed |= isinstance(kind, str)
+                dialogue |= kind in ("user", "assistant")
+                if kind == "assistant":
+                    if record.get("isApiErrorMessage"):
+                        api_error = True
+                    else:
+                        answer = True
+                owner = record.get("sessionId")
+                if isinstance(owner, str) and owner:
+                    has_id = True
+                    matches_id |= owner == identifier
+                del record
         if sample:
             if reason:
                 return TranscriptCheck(None, reason, number, sampled=True)
@@ -191,7 +215,15 @@ def _check_records(stream: BinaryIO, *, sample: bool) -> TranscriptCheck:
             for block in iter(lambda: stream.read(1024 * 1024), b""):
                 digest.update(block)
             return TranscriptCheck(digest.hexdigest(), reason, number)
-    return TranscriptCheck(None if sample else digest.hexdigest(), None if seen_record else "empty", sampled=sample)
+    # A newly forked session can have messages from its parent followed by
+    # records under its own ID. Missing IDs are common in legacy files.
+    issue = None
+    if typed and not dialogue:
+        issue = "no_dialogue"
+    elif has_id and not matches_id:
+        issue = "session_mismatch"
+    return TranscriptCheck(None if sample else digest.hexdigest(), None if seen_record else "empty",
+                           sampled=sample, conversation_issue=issue, only_api_errors=api_error and not answer)
 
 
 def _check_last_record(stream: BinaryIO) -> TranscriptCheck:
@@ -214,7 +246,7 @@ def _check_last_record(stream: BinaryIO) -> TranscriptCheck:
         if newline >= 0 or start == first_end:
             stream.seek(start + newline + 1)
             raw = stream.readline(MAX_TRANSCRIPT_LINE_BYTES + 1)
-            reason = "record_too_large" if len(raw) > MAX_TRANSCRIPT_LINE_BYTES else _record_error(raw)
+            reason = "record_too_large" if len(raw) > MAX_TRANSCRIPT_LINE_BYTES else _decode_record(raw)[1]
             return TranscriptCheck(None, reason, sampled=True)
         if last_content - start > MAX_TRANSCRIPT_LINE_BYTES:
             return TranscriptCheck(None, "record_too_large", sampled=True)
@@ -247,7 +279,7 @@ def inspect_transcript(path: Path, *, deep: bool = True) -> TranscriptCheck:
         with open(path, "rb", opener=_open_regular) as stream:
             if file_stamp(os.fstat(stream.fileno())) != stamp:
                 return TranscriptCheck(None, "changed")
-            result = _check_records(stream, sample=sample)
+            result = _check_records(stream, sample=sample, identifier=path.stem)
             if file_stamp(os.fstat(stream.fileno())) != stamp or file_stamp(path.lstat()) != stamp:
                 return TranscriptCheck(None, "changed")
         cache[mode] = result

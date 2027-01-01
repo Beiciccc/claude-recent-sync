@@ -14,13 +14,17 @@ from .cli import (
     ClaudeLayout,
     ProfileRef,
     SyncError,
-    doctor_profile,
     index_hashes,
     index_metadata,
-    inspect_transcript,
     mirror_sessions,
     read_session_index,
     valid_component,
+)
+from .switch_transcripts import (
+    check_transcripts,
+    switch_health,
+    unreadable_count,
+    watch_transcripts,
 )
 from .workflow import (
     detailed_plan,
@@ -157,13 +161,14 @@ def unavailable_directories(sessions):
     return active, archived - active
 
 
-def verify_coverage(layout, source, target, scope, original_primary, original_prior, original_roots):
+def verify_coverage(layout, source, target, scope, heads, prior, original_roots, snapshots):
     """Check reachable branches after the write, including newer target continuations."""
-    available = layout.build_transcript_index(requested=original_primary | original_prior)
-    if not original_primary.issubset(available):
+    available = layout.build_transcript_index(requested=heads | prior)
+    if unreadable_count(available, heads):
         raise SyncError("换号期间来源转录已变化，请刷新检查。")
+    growing = check_transcripts(available, snapshots)
     verified = []
-    for name, sid in scope.covered.items():
+    for name in scope.covered:
         path = target.session_dir / name
         landing = session_view(path, name=name)
         expected = scope.landings[name]
@@ -175,19 +180,16 @@ def verify_coverage(layout, source, target, scope, original_primary, original_pr
             raise SyncError("目标没有接续原来的对话分支，请手动核对。")
         if target_ahead(landing, expected):
             raise SyncError("目标对话进度在复查时发生回退，已停止后续操作，请手动核对。")
-        if inspect_transcript(available[sid], deep=False).reason:
-            raise SyncError("换号期间关联转录无法读取，请稍后重新检查。")
         verified.append(landing)
     unavailable_dirs, old_dirs = unavailable_directories(verified)
     context = account_context(layout, target)
     if not original_roots.issubset(context.pop("projectRoots")):
         raise SyncError("目标工作区缺少原会话的共享项目记忆目录。")
-    missing_prior = sum(sid not in available or bool(inspect_transcript(available[sid], deep=False).reason)
-                        for sid in original_prior)
+    missing_prior = unreadable_count(available, prior)
     context.update({"sourceCovered": len(scope.covered), "sourceUnavailable": len(scope.missing),
                     "keptNewer": len(scope.protected), "continuedBranches": len(scope.previous),
                     "missingProjectDirs": len(unavailable_dirs), "missingArchivedDirs": len(old_dirs),
-                    "manualReview": len(scope.conflicts), "priorCount": len(original_prior),
+                    "manualReview": len(scope.conflicts), "priorCount": len(prior), "growingTranscripts": growing,
                     "priorUnavailable": missing_prior, "retainedMissing": len(scope.retained_gaps)})
     return context
 
@@ -202,7 +204,7 @@ def automatic_merge(layout: ClaudeLayout, source: ProfileRef, target: ProfileRef
     if ((expected_source is not None and incoming != expected_source)
             or (expected_target is not None and before != expected_target)):
         raise SyncError("来源或目标工作区在换号期间已改变。")
-    left, right = doctor_profile(layout, source), doctor_profile(layout, target)
+    left, right = switch_health(layout, source), switch_health(layout, target)
     for name, health in (("来源", left), ("目标", right)):
         if health["invalidIndexes"] or health["invalidTranscripts"]:
             raise SyncError(health_error(name, health))
@@ -211,8 +213,9 @@ def automatic_merge(layout: ClaudeLayout, source: ProfileRef, target: ProfileRef
     plan = detailed_plan(source, target, delete=False)
     scope = choose_scope(source, target, plan, left, right)
     covered = source.select_indexes(list(scope.covered))
-    primary = set(scope.covered.values())
+    heads = set(scope.covered.values()) | {entry["cliSessionId"] for entry in scope.landings.values()}
     prior = scope.prior
+    snapshots = watch_transcripts(layout, heads, prior)
     original = account_context(layout, covered)
     roots = set(original.pop("projectRoots"))
     memories = memory_versions(layout, roots)
@@ -226,13 +229,14 @@ def automatic_merge(layout: ClaudeLayout, source: ProfileRef, target: ProfileRef
             guard()
         if source.index_hashes() != incoming:
             raise SyncError("来源在换号期间已改变，已停止写入。")
+        check_transcripts(layout.build_transcript_index(requested=set(snapshots)), snapshots)
         require_idle_branches(target, scope.write_targets)
 
     def verify():
-        health = doctor_profile(layout, target)
+        health = switch_health(layout, target)
         if not unchanged_gaps(health, scope.retained_gaps, index_hashes(target.session_dir), before):
             raise SyncError(health_error("目标", health))
-        return health, verify_coverage(layout, source, target, scope, primary, prior, roots)
+        return health, verify_coverage(layout, source, target, scope, heads, prior, roots, snapshots)
 
     def verify_written():
         if guard:
@@ -268,8 +272,10 @@ def automatic_merge(layout: ClaudeLayout, source: ProfileRef, target: ProfileRef
     warnings = []
     if context["verifiedMemory"] != len(memories):
         warnings.append("换号期间有共享记忆被其他程序更新或移除，请核对最新内容。")
+    if context["growingTranscripts"]:
+        warnings.append(f"换号期间有 {context['growingTranscripts']} 份转录继续写入，请确认最新进度。")
     if scope.missing:
-        warnings.append(f"来源有 {len(scope.missing)} 个入口无法定位转录，未复制这些入口。")
+        warnings.append(f"来源有 {len(scope.missing)} 个入口缺少可用对话记录，未复制这些入口。")
     if scope.retained_gaps:
         warnings.append(f"目标有 {len(scope.retained_gaps)} 个原有失联入口，已原样保留。")
     if scope.conflicts:
@@ -314,7 +320,7 @@ def switch_readiness(layout: ClaudeLayout, jobs, enabled: bool) -> dict:
         raise SyncError("未检测到普通模式登录账号，请先在 Claude Desktop 打开 Code。")
     source = jobs._exact_profile(current, None, source=True)
     initial = source.index_hashes()
-    left = doctor_profile(layout, source)
+    left = switch_health(layout, source)
     if left["invalidIndexes"] or left["invalidTranscripts"]:
         raise SyncError(health_error("来源", left))
     missing = unresolved(left)
@@ -340,8 +346,7 @@ def switch_readiness(layout: ClaudeLayout, jobs, enabled: bool) -> dict:
     unavailable_dirs, old_dirs = unavailable_directories(available_entries)
     previous.difference_update(primary)
     index = layout.build_transcript_index(requested=previous)
-    unavailable_prior = sum(sid not in index or bool(inspect_transcript(index[sid], deep=False).reason)
-                            for sid in previous)
+    unavailable_prior = unreadable_count(index, previous)
     rows = []
     for account in layout.account_ids():
         if account == current:
@@ -350,7 +355,7 @@ def switch_readiness(layout: ClaudeLayout, jobs, enabled: bool) -> dict:
         try:
             target = jobs._exact_profile(account, None, source=False)
             before = index_hashes(target.session_dir)
-            right = doctor_profile(layout, target)
+            right = switch_health(layout, target)
             if right["invalidIndexes"] or right["invalidTranscripts"]:
                 raise SyncError(health_error("目标", right))
             plan = detailed_plan(source, target, delete=False)
@@ -361,8 +366,7 @@ def switch_readiness(layout: ClaudeLayout, jobs, enabled: bool) -> dict:
             )
             landing_prior = scope.prior
             landing_index = layout.build_transcript_index(requested=landing_prior)
-            missing_prior = sum(sid not in landing_index or bool(inspect_transcript(landing_index[sid], deep=False).reason)
-                                for sid in landing_prior)
+            missing_prior = unreadable_count(landing_index, landing_prior)
             if index_hashes(target.session_dir) != before:
                 raise SyncError("目标列表在检查中发生变化，请重新检查。")
             caution = (scope.conflicts or scope.missing or scope.retained_gaps
@@ -385,6 +389,7 @@ def switch_readiness(layout: ClaudeLayout, jobs, enabled: bool) -> dict:
     return {
         "checkedAt": iso_now(), "enabled": enabled, "accountKey": f"{layout.claude_dir.name}/{current}",
         "profileId": source.profile_id, "sourceCount": len(initial), "available": len(usable),
+        "onlyApiErrors": left["onlyApiErrors"],
         "activeCount": active_missing + sum(not row.get("isArchived") for row in available_entries),
         "activeMissing": active_missing, "unlinked": len(missing), "priorCount": len(previous),
         "missingPrior": unavailable_prior, "projectCount": context["projectCount"],

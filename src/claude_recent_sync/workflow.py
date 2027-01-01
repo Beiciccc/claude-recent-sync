@@ -595,7 +595,7 @@ class HistoryStore:
                "deleted", "retained", "unchanged", "branchChanged", "targetAhead", "skipped", "sourceCovered",
                "sourceUnavailable", "keptNewer", "continuedBranches", "manualReview", "priorCount",
                "priorUnavailable", "retainedMissing", "missingProjectDirs", "missingArchivedDirs",
-               "verifiedMemory", "sourceMemory"}
+               "growingTranscripts", "verifiedMemory", "sourceMemory"}
     FLAGS = {"automatic", "exactSame", "semanticSame", "globalMemoryPresent"}
     SUBFIELDS = {
         "source": ACCOUNT_FIELDS,
@@ -604,7 +604,7 @@ class HistoryStore:
         "context": ("projectCount", "transcriptCount", "memoryFileCount", "memoryBytes",
                     "globalMemoryPresent", "storage", "sourceCovered", "sourceUnavailable", "keptNewer",
                     "continuedBranches", "manualReview", "priorCount", "priorUnavailable", "retainedMissing",
-                    "missingProjectDirs", "missingArchivedDirs", "verifiedMemory", "sourceMemory"),
+                    "missingProjectDirs", "missingArchivedDirs", "growingTranscripts", "verifiedMemory", "sourceMemory"),
     }
 
     def __init__(self, path: Path | None = None) -> None:
