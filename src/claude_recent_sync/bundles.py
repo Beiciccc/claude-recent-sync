@@ -6,6 +6,7 @@ import hmac
 import io
 import json
 import os
+import re
 import secrets
 import shutil
 import stat
@@ -15,21 +16,28 @@ import tarfile
 import tempfile
 import uuid
 import zlib
+from collections import defaultdict, deque
 from functools import lru_cache
 from pathlib import Path, PurePosixPath
 from typing import Any
 
 from .accounts import account_context, project_key
-from .cli import ClaudeLayout, ProfileRef, SyncError, file_sha256, local_json_files, read_session_index
+from .cli import (
+    MAX_TRANSCRIPT_LINE_BYTES, ClaudeLayout, ProfileRef, SyncError, file_sha256,
+    inspect_transcript, local_json_files, read_session_index, valid_component,
+)
 from .workflow import iso_now
 
 MAGIC = b"CRSYNC1\n"
 ITERATIONS = 200_000
 MAX_BYTES = 32 * 1024 ** 3
 MAX_MANIFEST_BYTES = 64 * 1024 ** 2
+MAX_INDEX_BYTES = 32 * 1024 ** 2
 MAX_MEMBERS = 200_000  # Includes manifest.json.
 GLOBAL_NAMES = {"CLAUDE.md", "rules", "commands", "agents", "skills", "codex-context"}
 PATH_FIELDS = {"cwd", "originCwd", "projectPath", "fullPath", "worktreePath", "originalCwd", "transcriptPath"}
+LINK_FIELDS = {"parentSessionId", "forkedFromSessionId", "previousSessionId", "priorSessionIds", "resumeSessionId"}
+LINK_MARKERS = tuple(f'"{key}"'.encode() for key in LINK_FIELDS | {"agentId"})
 
 
 def private_dir(path: Path) -> Path:
@@ -133,7 +141,8 @@ def valid_payload_path(value: str) -> PurePosixPath:
         return p
     if len(parts) >= 3 and parts[0] == "file-history":
         return p
-    if len(parts) >= 2 and parts[0] == "global" and parts[1] in GLOBAL_NAMES:
+    if (len(parts) >= 2 and parts[0] == "global" and parts[1] in GLOBAL_NAMES
+            and (parts[1] != "CLAUDE.md" or len(parts) == 2)):
         return p
     raise SyncError("迁移包包含未允许的文件。")
 
@@ -155,6 +164,16 @@ def _signature(path: Path) -> tuple[int, ...]:
     return info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_dev, info.st_ino
 
 
+def _absolute(value) -> bool:
+    return (isinstance(value, str) and value.startswith("/") and "\x00" not in value
+            and ".." not in PurePosixPath(value).parts)
+
+
+def _is_transcript(relative: PurePosixPath) -> bool:
+    return (len(relative.parts) >= 2 and relative.suffix == ".jsonl"
+            and not {"memory", "tool-results", "__pycache__"}.intersection(relative.parts[1:-1]))
+
+
 class _DigestReader:
     """Hash exactly the bytes written to tar, without a second disk read."""
 
@@ -168,6 +187,81 @@ class _DigestReader:
         return block
 
 
+def _linked_transcripts(layout, indexes, signatures):
+    transcript_index = layout.build_transcript_index()
+    cwd_by_root: dict[str, str] = {}
+    linked: dict[str, str] = {}
+    pending = deque()
+    primary = set()
+
+    def reference(value, cwd):
+        if isinstance(value, str) and value in transcript_index and value not in linked:
+            linked[value] = cwd
+            pending.append(value)
+        elif isinstance(value, list):
+            for item in value:
+                reference(item, cwd)
+        elif isinstance(value, dict):
+            for field in ("sessionId", "cliSessionId"):
+                reference(value.get(field), cwd)
+
+    for index in indexes:
+        data = read_session_index(index)
+        cwd = data.get("cwd")
+        if not _absolute(cwd):
+            raise SyncError("来源会话缺少有效项目路径。")
+        sid = data.get("cliSessionId")
+        if not isinstance(sid, str) or sid not in transcript_index:
+            raise SyncError("来源会话缺少关联转录，请刷新后重试。")
+        primary.add(sid)
+        for candidate in (cwd, data.get("originCwd")):
+            if _absolute(candidate):
+                cwd_by_root.setdefault(project_key(candidate), candidate)
+        # A title, message or bridge ID that happens to equal another local session
+        # ID is not a link. Follow only local session references.
+        for field, value in data.items():
+            if (field in LINK_FIELDS or field in {"priorSessions", "parentSession", "forkedFrom"}
+                    or field.lower().endswith(("clisessionid", "clisessionids"))):
+                reference(value, cwd)
+
+    selected = set()
+    while pending:
+        sid = pending.popleft()
+        path = transcript_index[sid]
+        relative = path.relative_to(layout.projects_dir)
+        if not _is_transcript(relative) or not valid_component(sid):
+            raise SyncError("来源会话缺少有效的项目转录。")
+        signatures[path] = _signature(path)
+        if sid in primary and inspect_transcript(path).reason:
+            raise SyncError("来源会话的转录内容无效，请检查后再导出。")
+        selected.add(path)
+        key = relative.parts[0]
+        # Older CLI versions stored subagent files at the project root. Follow
+        # those links once even when the transcript graph contains cycles.
+        with path.open("rb") as stream:
+            for line in iter(lambda: stream.readline(MAX_TRANSCRIPT_LINE_BYTES + 1), b""):
+                if len(line) > MAX_TRANSCRIPT_LINE_BYTES:
+                    raise SyncError("关联转录中的单条记录超过 32 MiB，无法导出。")
+                if key in cwd_by_root and not any(marker in line for marker in LINK_MARKERS):
+                    continue
+                try:
+                    row = json.loads(line)
+                except (ValueError, RecursionError):
+                    continue
+                if not isinstance(row, dict):
+                    continue
+                if key not in cwd_by_root and _absolute(row.get("cwd")) and project_key(row["cwd"]) == key:
+                    cwd_by_root[key] = row["cwd"]
+                for field in LINK_FIELDS:
+                    reference(row.get(field), linked[sid])
+                tool_result = row.get("toolUseResult")
+                for agent in (row.get("agentId"), tool_result.get("agentId") if isinstance(tool_result, dict) else None):
+                    if isinstance(agent, str):
+                        reference(agent if agent.startswith("agent-") else "agent-" + agent, linked[sid])
+        cwd_by_root.setdefault(key, linked[sid])
+    return selected, linked, cwd_by_root
+
+
 def export_bundle(layout: ClaudeLayout, ref: ProfileRef, output: Path, password: str,
                   include_global: bool = True, progress=None, account_email: str | None = None) -> dict[str, Any]:
     check_password(password)
@@ -177,77 +271,34 @@ def export_bundle(layout: ClaudeLayout, ref: ProfileRef, output: Path, password:
         raise SyncError("迁移包文件已存在，请选择新的文件名。")
     indexes = local_json_files(ref.session_dir)
     signatures = {p: _signature(p) for p in indexes}
-    context = account_context(layout, ref)
+    if any(signature[0] > MAX_INDEX_BYTES for signature in signatures.values()):
+        raise SyncError("单个会话索引超过 32 MiB，无法导出。")
+    context = account_context(layout, ref, deep=True)
     if context["missingTranscripts"] or context.get("invalidTranscripts") or not indexes:
         raise SyncError("来源为空，或对话记录缺失或无效，无法导出。")
     output.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    roots = [Path(root) for root in context["projectRoots"]]
-    transcript_index = layout.build_transcript_index()
-    cwd_by_root: dict[str, str] = {}
-    linked: dict[str, str] = {}
-
-    def references(value, cwd):
-        if isinstance(value, str) and value in transcript_index:
-            linked.setdefault(value, cwd)
-        elif isinstance(value, list):
-            for item in value:
-                references(item, cwd)
-        elif isinstance(value, dict):
-            for item in value.values():
-                references(item, cwd)
-
-    for p in indexes:
-        d = read_session_index(p)
-        cwd = d.get("cwd")
-        if not isinstance(cwd, str) or not Path(cwd).is_absolute():
-            raise SyncError("来源会话缺少有效项目路径。")
-        actual = transcript_index[d["cliSessionId"]].relative_to(layout.projects_dir).parts[0]
-        cwd_by_root.setdefault(actual, cwd)
-        cwd_by_root.setdefault(project_key(cwd), cwd)
-        references(d, cwd)
-    selected = set()
-    scanned = set()
-    while set(linked) - scanned:
-        sid = next(iter(set(linked) - scanned))
-        scanned.add(sid)
-        path = transcript_index[sid]
-        if path.is_symlink():
-            raise SyncError("关联转录是符号链接，请先将它还原为本机普通文件。")
-        selected.add(path)
-        key = path.relative_to(layout.projects_dir).parts[0]
-        cwd_by_root.setdefault(key, linked[sid])
-        related_root = layout.projects_dir / key
-        if related_root not in roots:
-            roots.append(related_root)
-        # Older CLI versions stored subagent files at the project root.
-        with path.open("rb") as stream:
-            for line in stream:
-                if not any(marker in line for marker in (b'"agentId"', b'"parentSessionId"', b'"forkedFromSessionId"')):
-                    continue
-                try:
-                    row = json.loads(line)
-                    if not isinstance(row, dict):
-                        continue
-                except (ValueError, UnicodeDecodeError):
-                    continue
-                for key in ("parentSessionId", "forkedFromSessionId"):
-                    references(row.get(key), linked[sid])
-                tool_result = row.get("toolUseResult")
-                for agent in (row.get("agentId"), tool_result.get("agentId") if isinstance(tool_result, dict) else None):
-                    if isinstance(agent, str):
-                        references(agent if agent.startswith("agent-") else "agent-" + agent, linked[sid])
+    selected, linked, cwd_by_root = _linked_transcripts(layout, indexes, signatures)
+    selected_ids = defaultdict(set)
+    for transcript in selected:
+        selected_ids[transcript.relative_to(layout.projects_dir).parts[0]].add(transcript.stem)
+    roots = sorted({Path(root) for root in context["projectRoots"]}
+                   | {layout.projects_dir / key for key in selected_ids})
     inputs = [(p, "indexes/" + p.name) for p in indexes]
+    memories = []
     for root in roots:
-        if root.name not in cwd_by_root:
+        if root.is_symlink() or root.name not in cwd_by_root:
             raise SyncError("无法确定项目目录的原始路径。")
         for p in regular_files(root):
             rel = p.relative_to(root)
-            if rel.parts[0] == "memory" or p in selected or any(part in linked for part in rel.parts):
-                inputs.append((p, "projects/" + root.name + "/" + rel.as_posix()))
+            if rel.parts[0] == "memory":
+                memories.append(p)
+            elif p not in selected and not selected_ids[root.name].intersection(rel.parts[:-1]):
+                continue
+            inputs.append((p, "projects/" + root.name + "/" + rel.as_posix()))
     history = layout.projects_dir.parent / "file-history"
     for sid in linked:
         folder = history / sid
-        if folder.is_dir() and not folder.is_symlink():
+        if not history.is_symlink() and folder.is_dir() and not folder.is_symlink():
             inputs.extend((p, "file-history/" + sid + "/" + p.relative_to(folder).as_posix())
                           for p in regular_files(folder))
     if include_global:
@@ -266,8 +317,12 @@ def export_bundle(layout: ClaudeLayout, ref: ProfileRef, output: Path, password:
         if path not in signatures:
             signatures[path] = _signature(path)
     context["projectCount"] = len(roots)
-    context["memoryFileCount"] = sum(name.startswith("projects/") and "/memory/" in name for _, name in inputs)
-    context["transcriptFileCount"] = sum(name.startswith("projects/") and name.endswith(".jsonl") for _, name in inputs)
+    context["memoryFileCount"] = len(memories)
+    context["memoryBytes"] = sum(signatures[path][0] for path in memories)
+    context["globalMemoryPresent"] = any(name == "global/CLAUDE.md" for _, name in inputs)
+    context["transcriptFileCount"] = sum(
+        name.startswith("projects/") and _is_transcript(PurePosixPath(name.removeprefix("projects/")))
+        for _, name in inputs)
     if progress:
         progress("scan", "关联会话分支与记忆", "completed", f"{len(indexes)} 个会话")
     total = sum(signatures[path][0] for path, _ in inputs)
@@ -293,6 +348,8 @@ def export_bundle(layout: ClaudeLayout, ref: ProfileRef, output: Path, password:
                         "deployment": layout.claude_dir.name, "indexCount": len(indexes),
                         "roots": [{"key": root.name, "cwd": cwd_by_root[root.name]} for root in roots],
                         "context": context, "includeGlobal": include_global, "files": records}
+            validate_manifest(manifest)
+            _primary_transcripts(ref.session_dir, manifest)
             payload = json.dumps(manifest, ensure_ascii=True).encode()
             if len(payload) > MAX_MANIFEST_BYTES or total + len(payload) > MAX_BYTES:
                 raise SyncError("迁移清单或账号数据超出迁移包上限。")
@@ -373,51 +430,134 @@ def _extract_archive(archive: Path, destination: Path) -> None:
         raise SyncError("迁移包文件不完整或路径冲突，请重新导出。") from exc
 
 
-def validate_bundle(root: Path) -> dict[str, Any]:
+def validate_manifest(data: dict[str, Any]) -> dict[str, dict]:
+    """Check the version-1 metadata without reading payload files during previews."""
     try:
-        data = json.loads((root / "manifest.json").read_text())
-        if data["format"] != 1 or not isinstance(data["files"], list) or not data["indexCount"]:
+        if (type(data["format"]) is not int or data["format"] != 1
+                or type(data["indexCount"]) is not int or data["indexCount"] < 1
+                or not isinstance(data["files"], list) or len(data["files"]) >= MAX_MEMBERS
+                or not isinstance(data["roots"], list) or not data["roots"]
+                or not isinstance(data["context"], dict) or not _absolute(data["sourceHome"])
+                or type(data.get("includeGlobal", True)) is not bool):
             raise ValueError()
-        records = data["files"]
-        expected = set()
-        for record in records:
-            relative = str(valid_payload_path(record["path"]))
-            if relative in expected:
-                raise ValueError()
-            expected.add(relative)
-            path = root / relative
-            if (path.is_symlink() or not path.is_file() or path.stat().st_size != record["size"]
-                    or file_sha256(path) != record["sha256"]):
-                raise ValueError()
-        actual = {p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file()}
-        if actual != expected | {"manifest.json"}:
+        if (not isinstance(data["createdAt"], str) or not data["createdAt"].strip()
+                or any(not valid_component(data[key]) for key in ("accountId", "profileId", "deployment"))):
             raise ValueError()
-        if len(list((root / "indexes").glob("local_*.json"))) != data["indexCount"]:
-            raise ValueError()
-        if not isinstance(data["sourceHome"], str) or not Path(data["sourceHome"]).is_absolute():
-            raise ValueError()
+
         keys = set()
         for row in data["roots"]:
             key = row["key"]
-            if (not isinstance(key, str) or "/" in key or "\\" in key or not key.startswith("-")
-                    or key in keys or not isinstance(row["cwd"], str) or not row["cwd"].startswith("/")):
+            if (not isinstance(key, str) or not key.startswith("-") or key in keys
+                    or any(c in key for c in ("/", "\\", "\x00")) or not _absolute(row["cwd"])):
                 raise ValueError()
             keys.add(key)
-        if any(Path(name).parts[1] not in keys for name in expected if name.startswith("projects/")):
-            raise ValueError()
-        for key in ("accountId", "profileId", "deployment", "createdAt"):
-            if not isinstance(data[key], str) or not data[key]:
+
+        records = {}
+        total = index_count = 0
+        for record in data["files"]:
+            path = valid_payload_path(record["path"])
+            size = record["size"]
+            if (str(path) in records or type(size) is not int or size < 0
+                    or not re.fullmatch(r"[a-f0-9]{64}", record["sha256"])):
                 raise ValueError()
-        if not isinstance(data["context"], dict):
+            records[str(path)] = record
+            total += size
+            if path.parts[0] == "indexes":
+                if not 0 < size <= MAX_INDEX_BYTES:
+                    raise ValueError()
+                index_count += 1
+            elif path.parts[0] == "projects" and path.parts[1] not in keys:
+                raise ValueError()
+            elif path.parts[0] == "global" and not data.get("includeGlobal", True):
+                raise ValueError()
+        if total > MAX_BYTES or index_count != data["indexCount"]:
             raise ValueError()
-        transcript_ids = {Path(name).stem for name in expected if name.startswith("projects/") and name.endswith(".jsonl")}
-        for path in (root / "indexes").glob("local_*.json"):
-            session = json.loads(path.read_text())
-            if (not isinstance(session, dict) or session.get("cliSessionId") not in transcript_ids
-                    or not isinstance(session.get("cwd"), str) or not session["cwd"].startswith("/")):
+        return records
+    except (ValueError, KeyError, TypeError, RecursionError) as exc:
+        raise SyncError("迁移包清单无效，请重新导出。") from exc
+
+
+def _primary_transcripts(index_dir: Path, data: dict) -> set[str]:
+    # Match the local scanner: a direct project transcript takes priority over
+    # legacy nested copies. A memory log is never a conversation transcript.
+    direct, nested = defaultdict(list), defaultdict(list)
+    history = set()
+    linked_keys = set()
+    for record in data["files"]:
+        path = PurePosixPath(record["path"])
+        if path.parts[0] == "file-history":
+            history.add(path.parts[1])
+        elif path.parts[0] == "projects" and _is_transcript(path.relative_to("projects")):
+            linked_keys.add(path.parts[1])
+            candidates = direct if len(path.parts) == 3 else nested
+            candidates[path.stem].append(path)
+    if history.difference(direct, nested):
+        raise SyncError("迁移包包含未关联的文件历史。")
+
+    roots = {row["key"]: row["cwd"] for row in data["roots"]}
+    primary = set()
+    for record in data["files"]:
+        if not record["path"].startswith("indexes/"):
+            continue
+        session = read_session_index(index_dir / PurePosixPath(record["path"]).name)
+        sid = session.get("cliSessionId")
+        if not valid_component(sid) or not _absolute(session.get("cwd")):
+            raise SyncError("迁移包包含无效的会话索引。")
+        candidates = direct.get(sid) or nested.get(sid, [])
+        if len(candidates) != 1:
+            raise SyncError("无法为迁移包中的会话找到唯一的对话记录。")
+        path = candidates[0]
+        key = path.parts[1]
+        locations = [cwd for cwd in (session["cwd"], session.get("originCwd")) if _absolute(cwd)]
+        session_keys = {project_key(cwd) for cwd in locations}
+        linked_keys.update(session_keys)
+        if (key not in session_keys and roots[key] not in locations
+                and not any(PurePosixPath(roots[key]) in PurePosixPath(cwd).parents for cwd in locations)):
+            raise SyncError("迁移包中的会话与项目路径不匹配。")
+        primary.add(str(path))
+    if not linked_keys.issuperset(roots):
+        raise SyncError("迁移包包含未关联的项目目录。")
+    return primary
+
+
+def validate_bundle(root: Path) -> dict[str, Any]:
+    try:
+        manifest = root / "manifest.json"
+        if (root.is_symlink() or manifest.is_symlink() or not manifest.is_file()
+                or manifest.stat().st_size > MAX_MANIFEST_BYTES):
+            raise ValueError()
+        data = json.loads(manifest.read_bytes())
+        records = validate_manifest(data)
+        if manifest.stat().st_size + sum(row["size"] for row in records.values()) > MAX_BYTES:
+            raise ValueError()
+        actual = set()
+        for path in root.rglob("*"):
+            if path.is_symlink():
+                raise ValueError()
+            if path.is_dir() or path == manifest:
+                continue
+            relative = path.relative_to(root).as_posix()
+            if (relative not in records or not path.is_file()
+                    or path.stat().st_size != records[relative]["size"]):
+                raise ValueError()
+            actual.add(relative)
+        if actual != records.keys():
+            raise ValueError()
+
+        primary = _primary_transcripts(root / "indexes", data)
+        for relative, record in records.items():
+            path = root / relative
+            if relative in primary:
+                check = inspect_transcript(path)
+                if check.reason:
+                    raise SyncError("迁移包中的会话转录内容无效，请检查来源后重新导出。")
+                digest = check.sha256
+            else:
+                digest = file_sha256(path)
+            if digest != record["sha256"]:
                 raise ValueError()
         return data
-    except (ValueError, KeyError, TypeError, OSError) as exc:
+    except (ValueError, KeyError, TypeError, OSError, RecursionError) as exc:
         raise SyncError("迁移包清单或文件校验失败。") from exc
 
 
@@ -431,8 +571,6 @@ class PathMapping:
                 raise SyncError("项目映射必须是完整的绝对路径。")
 
     def text(self, value: str) -> str:
-        import re
-
         # Longest matches win in one pass; replacements never get mapped a second time.
         pattern = "|".join(re.escape(a.rstrip("/")) for a in sorted(self.rules, key=len, reverse=True))
         return re.sub(r"(?:" + pattern + r")(?=/|$|[\s\"'<>])",

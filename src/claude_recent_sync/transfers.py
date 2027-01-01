@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from .accounts import AccountCatalog, account_context, context_signature, default_selections, project_key
-from .bundles import GLOBAL_NAMES, MAX_MANIFEST_BYTES, PathMapping, materialize_file, private_dir, regular_files, validate_bundle
+from .bundles import GLOBAL_NAMES, MAX_MANIFEST_BYTES, PathMapping, materialize_file, private_dir, regular_files, validate_bundle, validate_manifest
 from .cli import ProfileRef, SyncError, file_sha256, index_hashes, local_json_files, safe_load_json
 from .workflow import (
     detailed_plan, iso_now, profile_summary, run_sync_workflow,
@@ -162,6 +162,7 @@ class AccountTransfers:
         if (not isinstance(data.get("sourceHome"), str) or not isinstance(data.get("roots"), list)
                 or not isinstance(data.get("context"), dict) or not isinstance(data.get("files"), list)):
             raise SyncError("迁移包清单不完整，请重新导入。")
+        validate_manifest(data)
         mapping = PathMapping(data["sourceHome"], str(target_layout.projects_dir.parent.parent), mappings)
         project_paths = [{"source": row["cwd"], "target": mapping.text(row["cwd"]), "key": row["key"]}
                          for row in data["roots"]]
