@@ -36,3 +36,19 @@ export function formatRelative(value) {
   if (delta < 86_400_000) return `${Math.floor(delta / 3_600_000)} 小时前`;
   return formatDate(value);
 }
+
+export function formatBytes(value) {
+  if (!Number.isFinite(value) || value < 0) return "—";
+  const units = ["B", "KiB", "MiB", "GiB", "TiB"];
+  const group = Math.min(units.length - 1, Math.floor(Math.log2(Math.max(value, 1)) / 10));
+  return `${Number((value / 1024 ** group).toFixed(group ? 1 : 0))} ${units[group]}`;
+}
+
+export function modeName(data) {
+  return data?.deployment === "Claude-3p" ? "第三方模式" : "普通模式";
+}
+
+export function healthCount(health) {
+  return ["invalidIndexes", "invalidTranscripts", "missingTranscripts"].reduce(
+    (count, key) => count + (health?.[key]?.length || 0), 0);
+}

@@ -1,0 +1,172 @@
+// Exercise the production build with a new temporary home and a kernel-selected port.
+// There is intentionally no way to point this test at a user's running server.
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { existsSync } from "node:fs";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createInterface } from "node:readline";
+import { fileURLToPath } from "node:url";
+import AxeBuilder from "@axe-core/playwright";
+import { chromium } from "playwright";
+
+const root = fileURLToPath(new URL("../../../", import.meta.url));
+const availableChrome = existsSync("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome");
+const browser = await chromium.launch(availableChrome ? { channel: "chrome" } : {});
+
+async function session(scenario, width, height, colorScheme, test) {
+  const scratch = await mkdtemp(join(tmpdir(), "crsync-qa-"));
+  const service = spawn(process.env.PYTHON || "python3", ["-B", "scripts/demo.py", "--scenario", scenario],
+    { cwd: root, env: { ...process.env, HOME: scratch }, stdio: ["ignore", "pipe", "inherit"] });
+  const exit = once(service, "exit");
+  const lines = createInterface({ input: service.stdout });
+  const context = await browser.newContext({
+    viewport: { width, height }, locale: "zh-CN", colorScheme, reducedMotion: "reduce",
+  });
+  const page = await context.newPage();
+  page.setDefaultTimeout(10000);
+  const failures = [];
+  page.on("pageerror", (error) => failures.push(error.message));
+  const btn = (name) => page.getByRole("button", { name, exact: typeof name === "string" });
+  const label = (name) => page.getByLabel(name, { exact: true });
+  const dialog = page.getByRole("dialog");
+  async function audit(stage) {
+    const dimensions = await page.evaluate(() => [document.documentElement.scrollWidth, innerWidth]);
+    assert.equal(dimensions[0], dimensions[1], stage + " overflow");
+    const report = await new AxeBuilder({ page }).withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa"]).analyze();
+    const errors = report.violations.map((v) => [v.id, v.nodes.slice(0, 3).map((n) => n.target)]);
+    assert.deepEqual(errors, [], stage + " accessibility " + JSON.stringify(errors));
+    assert.deepEqual(failures, []);
+    console.log("✓", stage);
+  }
+  try {
+    const base = await Promise.race([once(lines, "line").then(([line]) => line), exit.then(() => null)]);
+    assert.match(base, /^http:\/\/127\.0\.0\.1:\d+$/);
+    assert.notEqual(new URL(base).port, "47631");
+    await page.goto(base);
+    await page.locator(".workspace").waitFor();
+    await test({ page, base, btn, label, dialog, audit, scratch });
+    assert.deepEqual(failures, []);
+  } finally {
+    await context.close();
+    service.kill("SIGTERM");
+    await exit;
+    lines.close();
+    await rm(scratch, { force: true, recursive: true });
+  }
+}
+
+async function accountFlow({ page, base, btn, label, dialog, audit, scratch }) {
+  const finish = async (text) => {
+    await dialog.getByText(text, { exact: true }).waitFor({ timeout: 20000 });
+    await btn("完成").click();
+    await dialog.waitFor({ state: "hidden" });
+  };
+  const get = async (path) => (await page.request.get(base + path)).json();
+  const targetCount = async () => (await get("/api/state")).target.sessionCount;
+  const source = label("来源账号");
+  await page.locator(".quick-choice").first().waitFor();
+  await audit("explicit source picker");
+  assert.equal(await targetCount(), 9);
+  await page.locator(".quick-choice").filter({ hasText: "lin@example.com" }).click();
+  await page.locator(".cmp-sessions summary").first().waitFor();
+  assert.equal(await source.inputValue(), "Claude/lin");
+  assert.equal(await btn("合并").getAttribute("aria-pressed"), "true");
+  assert.ok((await page.locator(".cmp-sessions summary").nth(1).boundingBox()).y < 760);
+  await audit("merge preview at 1280 x 800");
+  await btn("交换来源和目标").click();
+  await page.waitForFunction(() => document.querySelector('[aria-label="来源账号"]').value === "Claude/me");
+  await btn("交换来源和目标").click();
+  await btn("镜像").click();
+  await page.locator(".summary-deleted").waitFor();
+  await page.locator(".send-button").click();
+  await btn("确认镜像").waitFor();
+  assert.equal(await page.evaluate(() => document.activeElement.textContent), "取消");
+  await page.keyboard.press("Escape");
+  await dialog.waitFor({ state: "hidden" });
+  assert.equal(await targetCount(), 9);
+  await btn("合并").click();
+  await page.locator(".summary-updated").click();
+  await label("搜索会话或目录").fill("时区");
+  await page.locator(".cmp-sessions summary").first().click();
+  await page.getByRole("table", { name: "会话字段比较" }).waitFor();
+  await audit("filtered conversation fields");
+  await page.locator(".send-button").click();
+  await audit("pre-write review");
+  let interrupted = false;
+  await page.route("**/api/jobs/*", async (route) => {
+    if (!interrupted) { interrupted = true; await route.abort(); }
+    else await route.continue();
+  });
+  await btn("确认合并").click();
+  await btn("立即重试").click();
+  await btn("在后台继续").click();
+  await page.locator(".task-banner button").first().click();
+  await finish("同步完成");
+  assert.equal(await targetCount(), 12);
+  await page.locator(".recent-item").first().click();
+  await page.locator(".journal-expanded").waitFor();
+  await btn(/本机备份/).click();
+  await btn("恢复").first().click();
+  await audit("restore confirmation");
+  await btn("确认恢复").click();
+  await finish("备份已恢复");
+  assert.equal(await targetCount(), 9);
+  await page.locator("nav button").filter({ hasText: "账号同步" }).click();
+  await btn(/检查来源工作区/).click();
+  await btn("完整检查").click();
+  await finish("完整检查已结束");
+  await btn("导出来源账号").click();
+  const password = await label("迁移口令").inputValue();
+  assert.equal(await btn("加密并导出").isDisabled(), true);
+  await label("我已保存迁移口令").check();
+  await audit("export key acknowledgement");
+  await btn("加密并导出").click();
+  const [download] = await Promise.all([page.waitForEvent("download"),
+    page.getByRole("link", { name: "下载加密迁移包" }).click()]);
+  const bundle = join(scratch, "example.crsync");
+  await download.saveAs(bundle);
+  assert.equal((await readFile(bundle)).subarray(0, 7).toString(), "CRSYNC1");
+  await btn("完成").click();
+  await label("账号迁移包文件").setInputFiles(bundle);
+  await label("迁移口令").fill(password);
+  await btn("打开迁移包").click();
+  await finish("迁移包已打开");
+  await page.getByRole("tab", { name: /转录与附件/ }).click();
+  await page.locator(".cmp-files summary").first().waitFor();
+  assert.match(await source.inputValue(), /^package:/);
+  assert.equal(await targetCount(), 9);
+  await audit("package preview without applying");
+  await btn("本机存储").click();
+  await page.locator(".file-import").waitFor();
+  await audit("local storage");
+  await page.locator(".storage-row").filter({ has: page.locator(".file-import") }).getByRole("button", { name: /移除/ }).click();
+  await btn("确认移除").click();
+  await finish("本机副本已移除");
+  assert.deepEqual((await get("/api/storage")).items.map((item) => item.kind), ["export"]);
+  await page.locator("nav button").filter({ hasText: "账号同步" }).click();
+  assert.equal(await source.inputValue(), "");
+  assert.equal(await targetCount(), 9);
+  console.log("✓ merge, reconnect, restore, check, encrypted round trip, cleanup");
+}
+
+try {
+  await session("default", 1280, 800, "light", accountFlow);
+  await session("single", 390, 844, "dark", async ({ page, btn, audit }) => {
+    await page.locator(".welcome-guide").waitFor();
+    await audit("one local account");
+    await btn("打开侧栏").click();
+    await btn("设置").click();
+    await page.getByRole("switch", { name: "普通模式换号自动同步" }).click();
+    await btn("取消").click();
+    await audit("narrow dark settings");
+  });
+  await session("empty", 320, 650, "light", async ({ page, audit }) => {
+    await page.locator(".welcome-guide").waitFor();
+    await audit("empty first launch");
+  });
+} finally {
+  await browser.close();
+}
