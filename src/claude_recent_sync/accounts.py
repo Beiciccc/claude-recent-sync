@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import errno
 import hashlib
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -134,7 +135,21 @@ def account_context(layout: ClaudeLayout, ref: ProfileRef, *, deep: bool = False
     }
 
 
-def context_signature(layout: ClaudeLayout, ref: ProfileRef) -> str:
+@lru_cache(maxsize=4096)
+def _memory_hash(path: Path, stamp: tuple[int, ...]) -> str:
+    digest = file_sha256(path)
+    if file_stamp(path.lstat()) != stamp:
+        raise SyncError("项目记忆在比较时已改变，请刷新后重试。")
+    return digest
+
+
+def memory_hash(path: Path) -> str:
+    # For previewing shared, read-only memory only. Migration writes and backup
+    # checks always verify the on-disk bytes independently.
+    return _memory_hash(path, file_stamp(path.lstat()))
+
+
+def context_signature(layout: ClaudeLayout, ref: ProfileRef, *, indexes: dict[str, str] | None = None) -> str:
     """Bind the preview to local session data without re-reading multi-GB transcripts."""
     digest = hashlib.sha256()
 
@@ -147,11 +162,13 @@ def context_signature(layout: ClaudeLayout, ref: ProfileRef) -> str:
         for link in links:
             if link.index.is_symlink() or not link.index.is_file():
                 raise SyncError("会话索引必须是普通文件。")
-            add(link.index, file_sha256(link.index))
+            if indexes is not None and link.index.name not in indexes:
+                raise SyncError("会话索引已改变，请刷新比较。")
+            add(link.index, indexes[link.index.name] if indexes is not None else file_sha256(link.index))
         for path in sorted({link.transcript for link in links if link.transcript}):
             add(path, str(file_stamp(path.lstat())))
         for path in _memory_files(_project_roots(layout, links)):
-            add(path, file_sha256(path))
+            add(path, memory_hash(path))
     except OSError as exc:
         raise SyncError("会话或记忆文件不可用，请刷新比较后重试。") from exc
     return digest.hexdigest()

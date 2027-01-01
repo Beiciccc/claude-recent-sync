@@ -8,7 +8,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from .accounts import AccountCatalog, account_context, context_signature, default_selections, project_key
+from .accounts import AccountCatalog, account_context, context_signature, default_selections, memory_hash, project_key
 from .bundles import (
     GLOBAL_NAMES, MAX_MANIFEST_BYTES, PathMapping, materialize_file, private_dir, regular_files,
     validate_bundle, validate_manifest,
@@ -125,7 +125,7 @@ class AccountTransfers:
                 elif p.is_dir() and not p.is_symlink():
                     files.extend(regular_files(p))
         return file_plan([{"path": str(p.relative_to(layout.projects_dir.parent)), "kind": "shared",
-                           "size": p.stat().st_size, "currentSha256": file_sha256(p)}
+                           "size": p.stat().st_size, "currentSha256": memory_hash(p)}
                           for p in files])
 
     def _package_view(self, key, target_layout, mappings, include_global, index_dir):
@@ -255,7 +255,7 @@ class AccountTransfers:
             source_summary = profile_summary(source_layout, source)
             scope = account_context(source_layout, source)
             roots = scope.pop("projectRoots", [])
-            fingerprint = context_signature(source_layout, source)
+            fingerprint = context_signature(source_layout, source, indexes=incoming)
             memory = self.shared_memory(source_layout, roots, include_global)
         source_summary.update(self.identity(source_key, rows))
         target_summary = profile_summary(target_layout, target)
@@ -289,7 +289,7 @@ class AccountTransfers:
                   "target_profile": target.profile_id, "include_global": include_global,
                   "mappings": dict(mappings or {}), "mode": mode,
                   "selected_indexes": selected_indexes.copy() if selected_indexes is not None else None}
-        target_signature = plan_signature(context_signature(target_layout, target), memory, payload)
+        target_signature = plan_signature(context_signature(target_layout, target, indexes=before), memory, payload)
         with self.lock:
             self.plans[plan_id] = {"params": params, "fingerprint": fingerprint, "incoming": incoming,
                                    "before": before, "targetFingerprint": target_signature, "blockers": blockers,

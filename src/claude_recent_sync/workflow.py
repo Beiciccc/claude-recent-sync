@@ -28,7 +28,7 @@ from .cli import (
     local_json_files,
     mirror_sessions,
     plan_to_dict,
-    read_session_index,
+    index_metadata,
     safe_load_json,
 )
 
@@ -69,7 +69,7 @@ def timestamp_to_iso(value: Any) -> str | None:
 def session_view(path: Path | None, *, name: str) -> dict[str, Any] | None:
     if path is None or not path.exists():
         return None
-    data = read_session_index(path)
+    data = index_metadata(path)
     if not data:
         return {
             "indexName": name,

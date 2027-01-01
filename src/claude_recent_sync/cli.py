@@ -779,6 +779,44 @@ def read_session_index(path: Path) -> dict[str, Any]:
         return {}
 
 
+_DISPLAY_FIELDS = (
+    "title", "sessionId", "cliSessionId", "cwd", "originCwd", "model",
+    "createdAt", "lastActivityAt", "lastFocusedAt", "completedTurns",
+)
+
+
+@lru_cache(maxsize=1024)
+def _metadata_slot(path: Path, version: tuple[int, ...]) -> dict:
+    # Cache only the small display projection, never messages, provider settings
+    # or other fields in the original index. Do not cache oversized projections.
+    return {}
+
+
+def index_metadata(path: Path) -> dict[str, Any]:
+    """Reuse one decode across account health, comparison and selection views."""
+    try:
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode):
+            return {}
+        version = file_stamp(info)
+        slot = _metadata_slot(path, version)
+        previous = slot.get("fields")
+        if previous is not None:
+            return previous.copy()
+        data = read_session_index(path)
+        if file_stamp(path.lstat()) != version:
+            raise SyncError("比较期间会话索引已改变，请刷新后重试。")
+    except OSError:
+        return {}
+    if not data:
+        return {}
+    fields = {key: data[key] for key in _DISPLAY_FIELDS if key in data}
+    fields["isArchived"] = bool(data.get("isArchived"))
+    if sum(len(value) for value in fields.values() if isinstance(value, str)) <= 4096:
+        slot["fields"] = fields.copy()
+    return fields
+
+
 @dataclasses.dataclass
 class SessionLink:
     index: Path
@@ -793,7 +831,7 @@ def profile_links(layout: ClaudeLayout, profile: ProfileRef) -> list[SessionLink
     # The unrestricted doctor must also report dangling links and directories.
     paths = sorted(profile.session_dir.glob(SESSION_GLOB)) if profile.selected_indexes is None else profile.index_paths()
     for path in paths:
-        data = read_session_index(path)
+        data = index_metadata(path)
         identifier = data.get("cliSessionId")
         if not valid_component(identifier):
             identifier = None
