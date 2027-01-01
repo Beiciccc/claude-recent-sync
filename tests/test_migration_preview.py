@@ -127,3 +127,17 @@ class MigrationPreviewTests(unittest.TestCase):
         repaired = self.preview(mappings={project: str(self.dest.project)})
         self.assertTrue(repaired["planId"])
         self.assertEqual(repaired["blockers"], [])
+
+    def test_no_op_verification_does_not_report_success_after_external_removal(self):
+        self.service.run(self.preview()["planId"], settle_delay=0)
+        second = self.preview()
+        self.assertFalse(second["plan"]["changed"])
+        self.assertFalse(second["payloadPlan"]["changed"])
+
+        def on_settle(step, title, state, detail):
+            if step == "settle" and state == "running":
+                (self.dest.target.session_dir / "local_main.json").unlink()
+
+        with self.assertRaisesRegex(SyncError, "未执行写入"):
+            self.service.run(second["planId"], progress=on_settle, settle_delay=0)
+        self.assertFalse((self.dest.target.session_dir / "local_main.json").exists())

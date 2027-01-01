@@ -56,21 +56,42 @@ def _stamp(path: Path):
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
+def _verified_version(path: Path):
+    version = _stamp(path)
+    if version is None:
+        return None, None
+    digest = file_sha256(path)
+    if version != _stamp(path):
+        raise SyncError("目标文件在校验期间已改变，请刷新比较。")
+    return digest, version
+
+
 def _digest(path: Path) -> str | None:
-    return None if _stamp(path) is None else file_sha256(path)
+    return _verified_version(path)[0]
+
+
+def _remove(path: Path, version) -> None:
+    if version is None or _stamp(path) != version:
+        raise SyncError("文件在移除前已改变，请刷新比较。")
+    path.unlink()
 
 
 def atomic_copy(source: Path, target: Path) -> None:
     """Publish verified bytes on the destination volume, leaving partial copies hidden."""
-    _publish(source, target, expected=None)
+    _publish(source, target, expected=None, target_stamp=_stamp(target))
 
 
-def _publish(source: Path, target: Path, expected: str | None) -> None:
+# The injected copier is only used to exercise interrupted writes in tests.
+_default_copy = atomic_copy
+
+
+def _publish(source: Path, target: Path, expected: str | None, *, target_stamp=None) -> None:
     source_stamp = _stamp(source)
     if source_stamp is None or target.parent.is_symlink():
         raise SyncError("迁移来源缺失或目标目录无效。")
     target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    target_stamp = _stamp(target)
+    if target_stamp != _stamp(target):
+        raise SyncError("复制前文件已改变，请重新比较。")
     fd, filename = tempfile.mkstemp(prefix=".crsync-", dir=target.parent)
     os.close(fd)
     temporary = Path(filename)
@@ -188,7 +209,7 @@ def _rollback(applied: list[_Change], backup: Path) -> int:
     for change in reversed(applied):
         try:
             destination = change.destination
-            current = _digest(destination)
+            current, version = _verified_version(destination)
             if current == change.before:
                 continue
             if current != change.after:
@@ -196,9 +217,9 @@ def _rollback(applied: list[_Change], backup: Path) -> int:
                 failed += 1
                 continue
             if change.before is None:
-                destination.unlink()
+                _remove(destination, version)
             else:
-                _publish(change.saved(backup), destination, change.before)
+                _publish(change.saved(backup), destination, change.before, target_stamp=version)
             if _digest(destination) != change.before:
                 failed += 1
         except (SyncError, OSError):
@@ -256,14 +277,17 @@ def _transaction(*, layout, source, target, initial, stage, rows, incoming, befo
         for change in changes:
             payload = change.payload() if change.after is not None else None
             destination = change.destination
-            if _digest(destination) != change.before:
+            current, version = _verified_version(destination)
+            if current != change.before:
                 raise SyncError("目标文件已改变，请刷新比较。")
             if change.before == change.after:
                 continue
             # A copy can raise after publishing. Rollback also accepts an untouched file.
             applied.append(change)
             if payload is None:
-                destination.unlink()
+                _remove(destination, version)
+            elif copy is _default_copy:
+                _publish(payload, destination, change.after, target_stamp=version)
             else:
                 copy(payload, destination)
         check_results()

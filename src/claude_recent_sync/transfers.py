@@ -399,6 +399,11 @@ class AccountTransfers:
             )
         else:
             verify()
+            if (index_hashes(target.session_dir) != reviewed["before"]
+                    or source.index_hashes() != reviewed["incoming"]
+                    or plan_signature(context_signature(layout, target), inventory.memory,
+                                      inventory.payload) != reviewed["targetFingerprint"]):
+                raise SyncError("复查时会话或共享记录已改变，未执行写入。请刷新差异。")
         emit("settle", "延迟复查", "completed", "会话关联和写入文件校验通过")
         return {
             "id": uuid.uuid4().hex, "operation": "sync", "status": "success",

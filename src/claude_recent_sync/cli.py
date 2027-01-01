@@ -112,9 +112,15 @@ def safe_load_json(path: Path) -> Any | None:
 
 def file_sha256(path: Path) -> str:
     h = hashlib.sha256()
-    with path.open("rb") as fh:
+    with open(path, "rb", opener=_open_regular) as fh:
+        info = os.fstat(fh.fileno())
+        version = file_stamp(info)
+        if not stat.S_ISREG(info.st_mode):
+            raise SyncError("校验需要普通文件。")
         for chunk in iter(lambda: fh.read(1024 * 1024), b""):
             h.update(chunk)
+        if file_stamp(os.fstat(fh.fileno())) != version or file_stamp(path.lstat()) != version:
+            raise SyncError("文件在校验期间已改变，请重新比较。")
     return h.hexdigest()
 
 
@@ -621,9 +627,14 @@ def create_backup(
 
 
 def _check_index(path: Path, expected: str | None) -> None:
-    if path.is_symlink() or (expected is None and path.exists()) or (
-        expected is not None and (not path.is_file() or file_sha256(path) != expected)
-    ):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        if expected is None:
+            return
+        raise SyncError("会话索引已改变，请刷新后重试。") from None
+    if (expected is None or not stat.S_ISREG(info.st_mode) or file_sha256(path) != expected
+            or file_stamp(path.lstat()) != file_stamp(info)):
         raise SyncError("会话索引已改变，请刷新后重试。")
 
 
