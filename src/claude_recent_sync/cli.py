@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import fcntl
 import hashlib
 import json
 import math
@@ -11,6 +12,7 @@ import stat
 import sys
 import tempfile
 import time
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 from functools import lru_cache
 from pathlib import Path
@@ -700,6 +702,38 @@ def _apply_indexes(
             raise
 
 
+@contextmanager
+def write_guard(layout: ClaudeLayout):
+    """Coordinate independent UI/CLI writers without leaving stale lock files.
+
+    The Desktop store protects an index-only write, and the common project
+    store serializes operations spanning both Desktop deployments. Claude
+    itself does not participate, so all file version checks still apply.
+    """
+    with ExitStack() as locks:
+        held = set()
+        for directory in (layout.claude_dir, layout.projects_dir.parent):
+            try:
+                fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+            except FileNotFoundError:
+                continue
+            locks.callback(os.close, fd)
+            info = os.fstat(fd)
+            key = info.st_dev, info.st_ino
+            if key in held:
+                continue
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise SyncError("另一个本机进程正在写入这些会话，请等待完成后刷新。") from exc
+            except OSError as exc:
+                raise SyncError("无法锁定会话目录，请检查磁盘和访问权限。") from exc
+            held.add(key)
+        if not held:
+            raise SyncError("未找到可写入的 Claude 目录。")
+        yield
+
+
 def mirror_sessions(
     layout: ClaudeLayout,
     source: ProfileRef,
@@ -735,15 +769,18 @@ def mirror_sessions(
     if dry_run:
         return result
 
-    target.session_dir.mkdir(parents=True, exist_ok=True)
-    backup_dir = create_backup(
-        target, backup_root or layout.backup_root, f"{source.account_id[:8]}-to-{target.account_id[:8]}",
-        plan, expected_hashes=before,
-    )
-    after = incoming if delete else before | incoming
-    _apply_indexes(source, target.session_dir, backup_dir, incoming, before, after, verify_target)
-    result.update({"backup": str(backup_dir), "targetCountAfter": len(after), "overallSame": after == incoming})
-    return result
+    with write_guard(layout):
+        if source.index_hashes() != incoming or index_hashes(target.session_dir) != before:
+            raise SyncError("开始备份前会话已改变，请刷新比较。")
+        target.session_dir.mkdir(parents=True, exist_ok=True)
+        backup_dir = create_backup(
+            target, backup_root or layout.backup_root, f"{source.account_id[:8]}-to-{target.account_id[:8]}",
+            plan, expected_hashes=before,
+        )
+        after = incoming if delete else before | incoming
+        _apply_indexes(source, target.session_dir, backup_dir, incoming, before, after, verify_target)
+        result.update({"backup": str(backup_dir), "targetCountAfter": len(after), "overallSame": after == incoming})
+        return result
 
 
 def plan_to_dict(plan: MirrorPlan) -> dict[str, Any]:

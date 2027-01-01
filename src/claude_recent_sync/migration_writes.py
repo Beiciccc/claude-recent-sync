@@ -16,7 +16,7 @@ from typing import Callable
 
 from .bundles import GLOBAL_NAMES, valid_payload_path
 from .cli import (
-    ClaudeLayout, ProfileRef, SyncError, check_profile_path, doctor_profile, file_sha256, index_hashes, utc_stamp,
+    ClaudeLayout, ProfileRef, SyncError, check_profile_path, doctor_profile, file_sha256, index_hashes, utc_stamp, write_guard,
 )
 from .restore_preview import RestoreReview
 from .shared_files import projected_health, protect_deletions, references, related_ids
@@ -330,9 +330,10 @@ def apply_import(*, layout: ClaudeLayout, source: ProfileRef, target: ProfileRef
     """Back up, commit and verify one prepared import. Never scan unrelated files on rollback."""
     if not incoming:
         raise SyncError("迁移包来源没有会话。")
-    return _transaction(layout=layout, source=source, target=target, initial=initial, stage=stage,
-                        rows=_context_rows(mutations), incoming=incoming, before=before, delete=delete,
-                        verify=verify, copy=copy)
+    with write_guard(layout):
+        return _transaction(layout=layout, source=source, target=target, initial=initial, stage=stage,
+                            rows=_context_rows(mutations), incoming=incoming, before=before, delete=delete,
+                            verify=verify, copy=copy)
 
 
 def restore_context(directory: Path, layout: ClaudeLayout, data: dict, *, guarded=False) -> list[dict]:
@@ -392,9 +393,10 @@ def restore_import(backup: Path, layout: ClaudeLayout, create_safety_backup=True
                 for name in before.keys() | incoming.keys() | applied.keys()):
             raise SyncError("会话版本已改变或旧版备份缺少校验信息，不能自动回滚。")
     initial = detailed_plan(source, target)
-    safety = _transaction(layout=layout, source=source, target=target, initial=initial, stage=stage,
-                          rows=rows, incoming=incoming, before=before, delete=True,
-                          verify=verify_restore, copy=atomic_copy, restoring=True)
+    with write_guard(layout):
+        safety = _transaction(layout=layout, source=source, target=target, initial=initial, stage=stage,
+                              rows=rows, incoming=incoming, before=before, delete=True,
+                              verify=verify_restore, copy=atomic_copy, restoring=True)
     if not create_safety_backup:
         shutil.rmtree(safety, ignore_errors=True)
     return {
