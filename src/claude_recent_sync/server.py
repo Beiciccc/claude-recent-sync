@@ -1,28 +1,31 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import json
 import mimetypes
+import os
 import plistlib
 import re
 import secrets
 import shutil
+import socket
 import subprocess
 import sys
+import tempfile
 import threading
-import urllib.error
 import urllib.parse
-import urllib.request
 import uuid
 import webbrowser
 from http import HTTPStatus
+from http.client import HTTPConnection, HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
 from . import __version__
 from .cli import ClaudeLayout, SyncError, default_claude_dir, default_projects_dir
-from .bundles import MAX_BYTES, export_bundle, open_bundle, private_dir
+from .bundles import MAX_BYTES, check_password, export_bundle, open_bundle, private_dir
 from .transfers import AccountTransfers, restore_import
 from .workflow import (
     HistoryStore,
@@ -422,8 +425,30 @@ def first_query_value(query: dict[str, list[str]], key: str, default: str | None
     return value or default
 
 
+class RequestError(SyncError):
+    def __init__(self, status: int, message: str) -> None:
+        super().__init__(message)
+        self.status = status
+
+
+def required_text(body: dict[str, Any], key: str, label: str) -> str:
+    value = body.get(key)
+    if not isinstance(value, str) or not value.strip() or "\x00" in value:
+        raise SyncError(f"请提供有效的{label}。")
+    return value
+
+
+def unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    data = dict(pairs)
+    if len(data) != len(pairs):
+        raise SyncError("请求包含重复字段，请刷新后重试。")
+    return data
+
+
 class AppRequestHandler(BaseHTTPRequestHandler):
-    server_version = "ClaudeRecentSync/0.4"
+    server_version = f"ClaudeRecentSync/{__version__}"
+    timeout = 15
+    upload_timeout = 60
 
     @property
     def context(self) -> AppContext:
@@ -436,193 +461,284 @@ class AppRequestHandler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: Any) -> None:
         return
 
+    def end_headers(self) -> None:
+        self.response_started = True
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+        super().end_headers()
+
     def send_json(self, payload: Any, status: int = HTTPStatus.OK) -> None:
-        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8", "backslashreplace")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
-        self.send_header("X-Content-Type-Options", "nosniff")
         self.end_headers()
-        self.wfile.write(body)
+        if self.command != "HEAD":
+            self.wfile.write(body)
 
     def send_error_json(self, status: int, message: str) -> None:
-        self.send_json({"error": message}, status=status)
+        # Never append a second HTTP response to an interrupted download.
+        if self.response_started:
+            self.close_connection = True
+            return
+        try:
+            self.send_json({"error": message}, status=status)
+        except (ConnectionError, socket.timeout):
+            self.close_connection = True
 
-    def do_GET(self) -> None:
-        parsed = urllib.parse.urlparse(self.path)
-        query = urllib.parse.parse_qs(parsed.query)
+    def dispatch(self) -> None:
+        self.response_started = False
         try:
             self.require_local_host()
-            if parsed.path == "/api/ping":
-                self.send_json({"app": "claude-recent-sync", "version": __version__})
-                return
-            if parsed.path == "/api/state":
+            try:
+                parsed = urllib.parse.urlsplit(self.path)
+            except ValueError as exc:
+                raise SyncError("请求地址无效。") from exc
+            if parsed.scheme or parsed.netloc or not parsed.path.startswith("/") or "\x00" in parsed.path:
+                raise SyncError("请求地址无效。")
+            if self.command == "POST":
+                self.require_csrf()
+                self.handle_post(parsed.path)
+            else:
+                self.handle_get(parsed.path, parsed.query)
+        except RequestError as exc:
+            self.send_error_json(exc.status, str(exc))
+        except SyncError as exc:
+            self.send_error_json(HTTPStatus.BAD_REQUEST, str(exc))
+        except (socket.timeout, TimeoutError):
+            self.send_error_json(HTTPStatus.REQUEST_TIMEOUT, "接收请求超时，请重新提交。")
+        except ConnectionError:
+            self.close_connection = True
+        except OSError as exc:
+            if exc.errno in {errno.ENOSPC, errno.EDQUOT}:
+                self.send_error_json(HTTPStatus.INSUFFICIENT_STORAGE, "磁盘空间不足，请清理后重试。")
+            else:
+                self.send_error_json(HTTPStatus.INTERNAL_SERVER_ERROR, "无法读写本机数据，请检查目录和权限。")
+        except Exception:
+            self.send_error_json(HTTPStatus.INTERNAL_SERVER_ERROR, "本机服务处理请求失败，请刷新后重试。")
+
+    do_GET = do_HEAD = do_POST = dispatch
+
+    def handle_get(self, path: str, query_string: str) -> None:
+        if path == "/api/ping":
+            self.send_json({"app": "claude-recent-sync", "version": __version__})
+            return
+        if path == "/api/state":
+            try:
+                query = urllib.parse.parse_qs(query_string, keep_blank_values=True, errors="strict", max_num_fields=64)
+            except ValueError as exc:
+                raise SyncError("比较参数无效，请检查账号和路径。") from exc
+            if any(len(values) != 1 for values in query.values()):
+                raise SyncError("比较参数重复，请刷新后重试。")
+            if query.get("includeGlobal", ["true"])[0] not in {"true", "false"}:
+                raise SyncError("全局记忆选项必须是 true 或 false。")
+            try:
                 self.send_json(self.context.state(query))
-                return
-            if parsed.path == "/api/history":
-                self.send_json(
-                    {
-                        "events": self.context.history.list(),
-                        "backups": list_backups(self.context.layout),
-                    }
-                )
-                return
-            if parsed.path.startswith("/api/packages/"):
-                name = parsed.path.rsplit("/", 1)[-1]
-                if not re.fullmatch(r"[a-f0-9]{32}\.crsync", name):
-                    raise SyncError("未知的迁移包。")
-                path = self.context.state_dir / "exports" / name
-                if not path.is_file():
-                    raise SyncError("迁移包不存在。")
-                self.send_response(HTTPStatus.OK)
-                self.send_header("Content-Type", "application/octet-stream")
-                self.send_header("Content-Disposition", f'attachment; filename="account-{name}"')
-                self.send_header("Content-Length", str(path.stat().st_size))
-                self.send_header("Cache-Control", "no-store")
-                self.end_headers()
-                with path.open("rb") as stream:
-                    shutil.copyfileobj(stream, self.wfile)
-                return
-            if parsed.path.startswith("/api/jobs/"):
-                job_id = parsed.path.rsplit("/", 1)[-1]
-                job = self.context.jobs.get(job_id)
-                if not job:
-                    self.send_error_json(HTTPStatus.NOT_FOUND, "Task not found.")
-                    return
-                self.send_json(job)
-                return
-            if parsed.path.startswith("/api/"):
-                self.send_error_json(HTTPStatus.NOT_FOUND, "Endpoint not found.")
-                return
-            self.serve_static(parsed.path)
-        except SyncError as exc:
-            self.send_error_json(HTTPStatus.BAD_REQUEST, str(exc))
-        except Exception as exc:
-            self.send_error_json(HTTPStatus.INTERNAL_SERVER_ERROR, str(exc))
+            except RecursionError as exc:
+                raise SyncError("项目路径映射无效。") from exc
+            return
+        if path == "/api/history":
+            self.send_json(
+                {
+                    "events": self.context.history.list(),
+                    "backups": list_backups(self.context.layout),
+                }
+            )
+            return
+        if path.startswith("/api/packages/"):
+            self.download_package(path[len("/api/packages/"):])
+            return
+        if path.startswith("/api/jobs/"):
+            job_id = path[len("/api/jobs/"):]
+            job = self.context.jobs.get(job_id)
+            if not job:
+                raise RequestError(HTTPStatus.NOT_FOUND, "任务不存在或已过期，请刷新后查看运行记录。")
+            self.send_json(job)
+            return
+        if path.startswith("/api/"):
+            raise RequestError(HTTPStatus.NOT_FOUND, "请求的接口不存在。")
+        self.serve_static(path)
 
-    def do_POST(self) -> None:
-        parsed = urllib.parse.urlparse(self.path)
+    def download_package(self, name: str) -> None:
+        if not re.fullmatch(r"[a-f0-9]{32}\.crsync", name):
+            raise RequestError(HTTPStatus.NOT_FOUND, "未知的迁移包。")
+        path = self.context.state_dir / "exports" / name
+        if path.parent.is_symlink() or path.is_symlink() or not path.is_file():
+            raise RequestError(HTTPStatus.NOT_FOUND, "迁移包不存在，请重新导出。")
         try:
-            self.require_local_host()
-            self.require_csrf()
-            if parsed.path == "/api/packages/upload":
-                length = int(self.headers.get("Content-Length", "0"))
-                if length <= 0 or length > MAX_BYTES or length > shutil.disk_usage(self.context.state_dir).free:
-                    raise SyncError("迁移包大小无效或磁盘空间不足。")
-                token = uuid.uuid4().hex
-                path = private_dir(self.context.state_dir / "uploads") / (token + ".crsync")
-                self.connection.settimeout(60)
-                try:
-                    with path.open("xb") as output:
-                        path.chmod(0o600)
-                        remaining = length
-                        while remaining:
-                            block = self.rfile.read(min(1024 ** 2, remaining))
-                            if not block:
-                                raise SyncError("迁移包上传中断。")
-                            output.write(block)
-                            remaining -= len(block)
-                except Exception:
-                    path.unlink(missing_ok=True)
-                    raise
-                self.send_json({"uploadId": token})
-                return
-            body = self.read_json_body()
-            if parsed.path == "/api/accounts/email":
-                account = self.context.transfers.bind_email(str(body.get("accountKey") or ""), body.get("email"))
-                self.send_json({"account": account})
-                return
-            if parsed.path == "/api/sync":
-                plan_id = str(body.get("planId") or "")
-                job_id = self.context.jobs.start_task(
-                    "sync", lambda progress: self.context.transfers.run(plan_id, progress))
-                self.send_json({"jobId": job_id}, status=HTTPStatus.ACCEPTED)
-                return
-            if parsed.path == "/api/packages/export":
-                self.send_json({"jobId": self.context.export_account(body)}, status=HTTPStatus.ACCEPTED)
-                return
-            if parsed.path == "/api/packages/open":
-                self.send_json({"jobId": self.context.open_account(body)}, status=HTTPStatus.ACCEPTED)
-                return
-            if parsed.path == "/api/restore":
-                backup_id = optional_string(body.get("backupId"))
-                if not backup_id:
-                    raise SyncError("Backup id is required.")
-                job_id = self.context.jobs.start_restore(backup_id=backup_id)
-                self.send_json({"jobId": job_id}, status=HTTPStatus.ACCEPTED)
-                return
-            if parsed.path == "/api/settings":
-                updates: dict[str, Any] = {}
-                if "autoSync" in body:
-                    updates["autoSync"] = bool(body["autoSync"])
-                if "launchAtLogin" in body:
-                    enabled = bool(body["launchAtLogin"])
-                    set_launch_at_login(enabled, port=self.context.port)
-                    updates["launchAtLogin"] = enabled
-                settings = self.context.settings.update(updates)
-                self.send_json({"settings": settings})
-                return
-            if parsed.path == "/api/reveal":
-                path_value = optional_string(body.get("path"))
-                if not path_value:
-                    raise SyncError("Path is required.")
-                path = Path(path_value).expanduser().resolve()
-                allowed = [self.context.layout.backup_root.resolve(), (self.context.state_dir / "exports").resolve()]
-                if not any(root in path.parents or path == root for root in allowed):
-                    raise SyncError("只能打开本工具的备份或迁移包。")
-                subprocess.Popen(["open", "-R", str(path)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                self.send_json({"ok": True})
-                return
-            self.send_error_json(HTTPStatus.NOT_FOUND, "Endpoint not found.")
-        except SyncError as exc:
-            self.send_error_json(HTTPStatus.BAD_REQUEST, str(exc))
-        except json.JSONDecodeError:
-            self.send_error_json(HTTPStatus.BAD_REQUEST, "Invalid JSON body.")
-        except Exception as exc:
-            self.send_error_json(HTTPStatus.INTERNAL_SERVER_ERROR, str(exc))
+            stream = path.open("rb")
+        except FileNotFoundError as exc:
+            raise RequestError(HTTPStatus.NOT_FOUND, "迁移包不存在，请重新导出。") from exc
+        with stream:
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Disposition", f'attachment; filename="account-{name}"')
+            self.send_header("Content-Length", str(os.fstat(stream.fileno()).st_size))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            if self.command != "HEAD":
+                shutil.copyfileobj(stream, self.wfile)
+
+    def handle_post(self, path: str) -> None:
+        if path == "/api/packages/upload":
+            self.upload_package()
+            return
+        body = self.read_json_body()
+        if path == "/api/accounts/email":
+            key = required_text(body, "accountKey", "账号")
+            account = self.context.transfers.bind_email(key, body.get("email"))
+            self.send_json({"account": account})
+            return
+        if path == "/api/sync":
+            plan_id = required_text(body, "planId", "比较结果")
+            job_id = self.context.jobs.start_task(
+                "sync", lambda progress: self.context.transfers.run(plan_id, progress))
+            self.send_json({"jobId": job_id}, status=HTTPStatus.ACCEPTED)
+            return
+        if path in {"/api/packages/export", "/api/packages/open"}:
+            check_password(required_text(body, "password", "迁移口令"))
+            if path == "/api/packages/export":
+                required_text(body, "source", "来源账号")
+                if body.get("sourceProfile") is not None:
+                    required_text(body, "sourceProfile", "来源组织")
+                if "includeGlobal" in body and not isinstance(body["includeGlobal"], bool):
+                    raise SyncError("全局记忆选项必须是布尔值。")
+                job_id = self.context.export_account(body)
+            else:
+                required_text(body, "uploadId", "上传文件编号")
+                job_id = self.context.open_account(body)
+            self.send_json({"jobId": job_id}, status=HTTPStatus.ACCEPTED)
+            return
+        if path == "/api/restore":
+            backup_id = required_text(body, "backupId", "备份编号")
+            if "/" in backup_id or backup_id in {".", ".."}:
+                raise SyncError("备份编号无效。")
+            job_id = self.context.jobs.start_restore(backup_id=backup_id)
+            self.send_json({"jobId": job_id}, status=HTTPStatus.ACCEPTED)
+            return
+        if path == "/api/settings":
+            if not body or body.keys() - {"autoSync", "launchAtLogin"}:
+                raise SyncError("请选择有效的设置项。")
+            if not all(isinstance(value, bool) for value in body.values()):
+                raise SyncError("设置开关必须是布尔值。")
+            if "launchAtLogin" in body:
+                set_launch_at_login(body["launchAtLogin"], port=self.context.port)
+            settings = self.context.settings.update(body)
+            self.send_json({"settings": settings})
+            return
+        if path == "/api/reveal":
+            path_value = required_text(body, "path", "文件路径")
+            try:
+                file_path = Path(path_value).expanduser().resolve()
+            except (ValueError, RuntimeError) as exc:
+                raise SyncError("文件路径无效。") from exc
+            allowed = [self.context.layout.backup_root.resolve(), (self.context.state_dir / "exports").resolve()]
+            if not any(root in file_path.parents or file_path == root for root in allowed):
+                raise SyncError("只能打开本工具的备份或迁移包。")
+            if not file_path.exists():
+                raise RequestError(HTTPStatus.NOT_FOUND, "文件已移动或删除。")
+            subprocess.Popen(["open", "-R", str(file_path)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            self.send_json({"ok": True})
+            return
+        raise RequestError(HTTPStatus.NOT_FOUND, "请求的接口不存在。")
 
     def require_csrf(self) -> None:
-        token = self.headers.get("X-CSRF-Token")
-        if not secrets.compare_digest(token or "", self.context.csrf_token):
-            raise SyncError("Invalid request token. Refresh the app and try again.")
-        origin = self.headers.get("Origin")
-        host = self.headers.get("Host")
-        if origin and host and urllib.parse.urlparse(origin).netloc != host:
-            raise SyncError("Cross-origin requests are not allowed.")
+        tokens = self.headers.get_all("X-CSRF-Token", [])
+        if (len(tokens) != 1 or not tokens[0].isascii()
+                or not secrets.compare_digest(tokens[0], self.context.csrf_token)):
+            raise RequestError(HTTPStatus.FORBIDDEN, "请求凭证无效，请刷新页面后重试。")
+        origins = self.headers.get_all("Origin", [])
+        if origins and (len(origins) != 1 or origins[0].lower() != "http://" + self.headers["Host"].lower()):
+            raise RequestError(HTTPStatus.FORBIDDEN, "只允许从本机应用页面提交请求。")
 
     def require_local_host(self) -> None:
-        host = urllib.parse.urlsplit("//" + self.headers.get("Host", "")).hostname
-        if host not in {"127.0.0.1", "localhost", "::1"}:
-            raise SyncError("只允许本机访问。")
+        hosts = self.headers.get_all("Host", [])
+        host = hosts[0].lower() if len(hosts) == 1 else ""
+        match = re.fullmatch(r"(?:127\.0\.0\.1|localhost|\[::1\])(?::([0-9]{1,5}))?", host)
+        if not match or (match[1] and int(match[1]) != self.server.server_port):
+            raise RequestError(HTTPStatus.FORBIDDEN, "只允许本机访问。")
+
+    def content_length(self, limit: int) -> int:
+        if "Transfer-Encoding" in self.headers:
+            raise SyncError("请使用带有明确内容长度的请求。")
+        values = self.headers.get_all("Content-Length", [])
+        if not values:
+            raise RequestError(HTTPStatus.LENGTH_REQUIRED, "请求缺少内容长度。")
+        if len(values) != 1 or not re.fullmatch(r"[0-9]{1,20}", values[0]):
+            raise SyncError("请求内容长度无效。")
+        length = int(values[0])
+        if not length:
+            raise SyncError("请求内容不能为空。")
+        if length > limit:
+            raise RequestError(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "请求内容过大。")
+        return length
 
     def read_json_body(self) -> dict[str, Any]:
-        length = int(self.headers.get("Content-Length", "0"))
-        if length > 64 * 1024:
-            raise SyncError("Request body is too large.")
-        data = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+        length = self.content_length(64 * 1024)
+        if self.headers.get_content_type() != "application/json":
+            raise RequestError(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, "请使用 JSON 格式提交请求。")
+        raw = self.rfile.read(length)
+        if len(raw) != length:
+            raise SyncError("请求内容不完整，请重新提交。")
+        try:
+            data = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_fields)
+        except (ValueError, RecursionError) as exc:
+            raise SyncError("请求内容不是有效的 UTF-8 JSON。") from exc
         if not isinstance(data, dict):
-            raise SyncError("JSON body must be an object.")
+            raise SyncError("请求内容必须是 JSON 对象。")
         return data
+
+    def upload_package(self) -> None:
+        length = self.content_length(MAX_BYTES)
+        if length > shutil.disk_usage(self.context.state_dir).free:
+            raise RequestError(HTTPStatus.INSUFFICIENT_STORAGE, "磁盘空间不足，无法上传迁移包。")
+        root = self.context.state_dir / "uploads"
+        if root.is_symlink():
+            raise SyncError("请检查迁移包上传目录。")
+        private_dir(root)
+        self.connection.settimeout(self.upload_timeout)
+        token = uuid.uuid4().hex
+        destination = root / (token + ".crsync")
+        # A partial upload must never appear in the list of completed packages.
+        # Link only after close so we also avoid replacing an existing package.
+        output = tempfile.NamedTemporaryFile(dir=root, prefix=".", suffix=".part", delete=False)
+        temporary = Path(output.name)
+        try:
+            with output:
+                remaining = length
+                while remaining:
+                    block = self.rfile.read(min(1024 ** 2, remaining))
+                    if not block:
+                        raise SyncError("迁移包上传中断，请重新选择文件。")
+                    output.write(block)
+                    remaining -= len(block)
+            os.link(temporary, destination)
+        finally:
+            temporary.unlink(missing_ok=True)
+        try:
+            self.send_json({"uploadId": token})
+        except OSError:
+            destination.unlink(missing_ok=True)
+            raise
 
     def serve_static(self, request_path: str) -> None:
         relative = request_path.lstrip("/") or "index.html"
         candidate = (self.static_dir / relative).resolve()
         static_root = self.static_dir.resolve()
         if static_root not in candidate.parents and candidate != static_root:
-            self.send_error_json(HTTPStatus.NOT_FOUND, "File not found.")
-            return
-        # Only content-hashed bundle files may be cached forever; fixed names such as
-        # favicon.svg or theme-init.js must revalidate so updates reach the browser.
-        hashed_asset = candidate.is_file() and candidate.parent == static_root / "assets"
+            raise RequestError(HTTPStatus.NOT_FOUND, "文件不存在。")
         if not candidate.is_file():
             if Path(relative).suffix:
-                self.send_error_json(HTTPStatus.NOT_FOUND, "File not found.")
-                return
-            candidate = self.static_dir / "index.html"
-        if not candidate.is_file():
-            self.send_error_json(HTTPStatus.SERVICE_UNAVAILABLE, "The web interface has not been built.")
-            return
+                raise RequestError(HTTPStatus.NOT_FOUND, "文件不存在。")
+            candidate = (static_root / "index.html").resolve()
+        if not candidate.is_file() or static_root not in candidate.parents:
+            raise RequestError(HTTPStatus.SERVICE_UNAVAILABLE, "本机界面尚未构建，请重新安装应用。")
+        # Only content-hashed bundle files may be cached forever.
+        hashed_asset = candidate.parent == static_root / "assets" and re.fullmatch(
+            r".+-[A-Za-z0-9_-]{6,}\.[^.]+", candidate.name)
         body = candidate.read_bytes()
         mime_type = mimetypes.guess_type(candidate.name)[0] or "application/octet-stream"
         self.send_response(HTTPStatus.OK)
@@ -630,36 +746,50 @@ class AppRequestHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         cache = "public, max-age=31536000, immutable" if hashed_asset else "no-cache"
         self.send_header("Cache-Control", cache)
-        self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header(
             "Content-Security-Policy",
-            "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'",
+            "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; "
+            "frame-ancestors 'none'; base-uri 'none'; object-src 'none'; form-action 'self'",
         )
         self.end_headers()
-        self.wfile.write(body)
-
-
-def optional_string(value: Any) -> str | None:
-    return value if isinstance(value, str) and value.strip() else None
+        if self.command != "HEAD":
+            self.wfile.write(body)
 
 
 class AppHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
 
     def __init__(self, address: tuple[str, int], context: AppContext, static_dir: Path) -> None:
+        if address[0] not in {"127.0.0.1", "localhost"}:
+            raise SyncError("只允许在本机地址启动服务。")
+        if not 0 <= address[1] <= 65535:
+            raise SyncError("本机服务端口无效。")
         super().__init__(address, AppRequestHandler)
         self.context = context
         self.static_dir = static_dir
 
 
 def existing_server_url(host: str, port: int) -> str | None:
-    url = f"http://{host}:{port}"
-    try:
-        with urllib.request.urlopen(f"{url}/api/ping", timeout=0.5) as response:
-            payload = json.loads(response.read().decode("utf-8"))
-    except (OSError, urllib.error.URLError, json.JSONDecodeError):
+    if host not in {"127.0.0.1", "localhost"} or not 1 <= port <= 65535:
         return None
-    return url if payload.get("app") == "claude-recent-sync" else None
+    # Probe the loopback address directly, without environment proxies or redirects.
+    connection = HTTPConnection(host, port, timeout=0.5)
+    try:
+        connection.request("GET", "/api/ping")
+        with connection.getresponse() as response:
+            if response.status != HTTPStatus.OK:
+                return None
+            raw = response.read(4097)
+            if len(raw) > 4096:
+                return None
+            payload = json.loads(raw.decode("utf-8"))
+    except (OSError, HTTPException, ValueError, RecursionError):
+        return None
+    finally:
+        connection.close()
+    if isinstance(payload, dict) and payload.get("app") == "claude-recent-sync":
+        return f"http://{host}:{port}"
+    return None
 
 
 def run_ui(
