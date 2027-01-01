@@ -4,10 +4,13 @@ import argparse
 import dataclasses
 import hashlib
 import json
+import os
 import shutil
+import stat
 import sys
 import time
 from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -91,6 +94,87 @@ def file_sha256(path: Path) -> str:
         for chunk in iter(lambda: fh.read(1024 * 1024), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+# A transcript can span gigabytes. Bound the decoder's input by record, not file.
+MAX_TRANSCRIPT_LINE_BYTES = 32 * 1024 * 1024
+
+
+@dataclasses.dataclass(frozen=True)
+class TranscriptCheck:
+    sha256: str | None
+    reason: str | None = None
+    line: int | None = None
+
+
+def _file_stamp(info: os.stat_result) -> tuple[int, ...]:
+    # ctime catches same-size in-place edits with restored mtime; inode catches replacements.
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _reject_constant(value: str) -> None:
+    # Python's default decoder accepts NaN and Infinity, which are not JSON.
+    raise ValueError("Non-finite JSON number")
+
+
+_JSON_DECODER = json.JSONDecoder(parse_constant=_reject_constant)
+
+
+def _record_error(raw: bytes) -> str | None:
+    try:
+        record = _JSON_DECODER.decode(raw.decode("utf-8"))
+    except (ValueError, RecursionError):
+        return "invalid_json"
+    return None if isinstance(record, dict) and record else "invalid_record"
+
+
+@lru_cache(maxsize=8192)
+def _check_transcript(path: Path, stamp: tuple[int, ...]) -> TranscriptCheck:
+    # Store only the digest and first error location, never message bodies or decoder errors.
+    digest = hashlib.sha256()
+    reason = None
+    line = None
+    seen_record = False
+
+    def opener(name: str, flags: int) -> int:
+        return os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
+
+    with open(path, "rb", opener=opener) as stream:
+        if _file_stamp(os.fstat(stream.fileno())) != stamp:
+            return TranscriptCheck(None, "changed")
+        for number, raw in enumerate(iter(lambda: stream.readline(MAX_TRANSCRIPT_LINE_BYTES + 1), b""), 1):
+            digest.update(raw)
+            if len(raw) > MAX_TRANSCRIPT_LINE_BYTES:
+                reason = "record_too_large"
+            else:
+                if number == 1:
+                    raw = raw.removeprefix(b"\xef\xbb\xbf")
+                if not raw or raw.isspace():
+                    continue
+                seen_record = True
+                reason = _record_error(raw)
+            if reason:
+                line = number
+                # Include the entire file in the preview even if a target record is broken.
+                for block in iter(lambda: stream.read(1024 * 1024), b""):
+                    digest.update(block)
+                break
+        if _file_stamp(os.fstat(stream.fileno())) != stamp or _file_stamp(path.lstat()) != stamp:
+            return TranscriptCheck(None, "changed")
+    if not reason and not seen_record:
+        reason = "empty"
+    return TranscriptCheck(digest.hexdigest(), reason, line)
+
+
+def inspect_transcript(path: Path) -> TranscriptCheck:
+    """Validate UTF-8 JSON objects, allowing old record schemas and blank lines."""
+    try:
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode):
+            return TranscriptCheck(None, "unreadable")
+        return _check_transcript(path, _file_stamp(info))
+    except OSError:
+        return TranscriptCheck(None, "unreadable")
 
 
 def utc_stamp() -> str:
