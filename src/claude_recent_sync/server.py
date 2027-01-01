@@ -46,26 +46,31 @@ LAUNCH_AGENT_LABEL = "com.beiciccc.claude-recent-sync"
 class SettingsStore:
     def __init__(self) -> None:
         self.store = JsonStore(app_state_dir() / "settings.json")
+        self.auto_revision = 0
 
     def get(self) -> dict[str, Any]:
         value = self.store.read({})
         if not isinstance(value, dict):
             value = {}
         return {
-            "autoSync": bool(value.get("autoSync", False)),
+            "autoSync": value.get("autoSync") is True,
             "launchAtLogin": launch_agent_path().exists(),
-            "lastActiveAccountId": value.get("lastActiveAccountId"),
-            "lastAutoSyncAt": value.get("lastAutoSyncAt"),
-            "lastAutoError": value.get("lastAutoError"),
+            **{key: value.get(key) if isinstance(value.get(key), str) else None
+               for key in ("lastActiveAccountId", "lastAutoSyncAt", "lastAutoError")},
         }
 
     def update(self, values: dict[str, Any]) -> dict[str, Any]:
-        current = self.store.read({})
-        if not isinstance(current, dict):
-            current = {}
-        current.update(values)
-        self.store.write(current)
-        return self.get()
+        # Serialize the entire read/modify/write against watcher and UI updates.
+        with self.store.lock:
+            current = self.store.read({})
+            if not isinstance(current, dict):
+                current = {}
+            enabled = current.get("autoSync") is True
+            current.update(values)
+            self.store.write(current)
+            if enabled != (current.get("autoSync") is True):
+                self.auto_revision += 1
+            return self.get()
 
 
 def launch_agent_path() -> Path:
@@ -113,6 +118,8 @@ def set_launch_at_login(enabled: bool, *, port: int) -> None:
 
 
 class JobManager:
+    MAX_JOBS = 32
+
     def __init__(self, layout: ClaudeLayout, history: HistoryStore) -> None:
         self.layout = layout
         self.history = history
@@ -121,6 +128,10 @@ class JobManager:
         self.running_id: str | None = None
 
     def _new_job(self, operation: str, *, automatic: bool) -> dict[str, Any]:
+        if self.running_id:
+            raise SyncError("另一个任务正在运行，请等待完成。")
+        while len(self.jobs) >= self.MAX_JOBS:
+            self.jobs.pop(next(iter(self.jobs)))
         job_id = str(uuid.uuid4())
         job = {
             "id": job_id,
@@ -137,8 +148,10 @@ class JobManager:
         self.running_id = job_id
         return job
 
-    def _progress(self, job_id: str, step_id: str, label: str, state: str, detail: str | None) -> None:
+    def _progress(self, job_id: str, step_id: str, label: str, state: str, detail: str | None = None) -> None:
         with self.lock:
+            if self.running_id != job_id:
+                return
             job = self.jobs[job_id]
             existing = next((item for item in job["steps"] if item["id"] == step_id), None)
             payload = {"id": step_id, "label": label, "state": state, "detail": detail}
@@ -148,60 +161,110 @@ class JobManager:
                 existing.update(payload)
             job["status"] = "running"
 
-    def _finish(self, job_id: str, result: dict[str, Any] | None, error: Exception | None) -> None:
+    def _finish(self, job_id: str, result: dict[str, Any] | None, error: Exception | None,
+                metadata: dict[str, Any] | None = None) -> None:
         with self.lock:
+            if self.running_id != job_id:
+                return
             job = self.jobs[job_id]
             job["completedAt"] = iso_now()
-            if error is None and result is not None:
-                job["status"] = result.get("status", "success")
-                job["result"] = result
-                for step in job["steps"]:
-                    if step["state"] == "running":
+            try:
+                if not isinstance(result, dict) or result.get("status", "success") not in ("success", "warning"):
+                    error = error or SyncError((result.get("error") if isinstance(result, dict) else None)
+                                               or "任务没有返回有效结果。")
+                if error is None:
+                    job["status"] = result.get("status", "success")
+                    # /api/state embeds the latest job; never resend an entire comparison.
+                    job["result"] = {k: v for k, v in result.items()
+                                     if k not in ("remainingPlan", "stoppedBackends", "retryAttempts")}
+                else:
+                    job["status"] = "failed"
+                    job["error"] = (str(error) or "任务未能完成。")[:4096]
+                active_steps = [step for step in job["steps"] if step["state"] == "running"]
+                if error and not active_steps:
+                    active_steps.append({"id": "error", "label": "任务失败"})
+                    job["steps"].extend(active_steps)
+                for step in active_steps:
+                    if error:
+                        step.update({"state": "failed", "detail": job["error"]})
+                    else:
                         step["state"] = "completed"
-                self.history.append(result | {"jobId": job_id, "automatic": job["automatic"]})
-            else:
-                job["status"] = "failed"
-                job["error"] = str(error or "Unknown error")
-                running_step = next(
-                    (item for item in reversed(job["steps"]) if item["state"] == "running"),
-                    None,
-                )
-                if running_step:
-                    running_step.update({"state": "failed", "detail": job["error"]})
-                elif not job["steps"]:
-                    job["steps"].append(
-                        {"id": "error", "label": "任务失败", "state": "failed", "detail": job["error"]}
-                    )
-                self.history.append(
-                    {
-                        "jobId": job_id,
-                        "id": job_id,
-                        "operation": job["operation"],
-                        "automatic": job["automatic"],
-                        "status": "failed",
-                        "startedAt": job["createdAt"],
-                        "completedAt": job["completedAt"],
-                        "error": job["error"],
-                    }
-                )
-            if self.running_id == job_id:
+
+                event = dict(metadata or {})
+                event.update(job["result"] or {})
+                event.setdefault("id", job_id)
+                event.update(jobId=job_id, operation=job["operation"], automatic=job["automatic"],
+                             status=job["status"], startedAt=job["createdAt"], completedAt=job["completedAt"])
+                if error:
+                    event["error"] = job["error"]
+                try:
+                    self.history.append(event)
+                except Exception:
+                    # A logging failure cannot undo a completed transfer or mask a task failure.
+                    job["historyError"] = "未能保存运行记录，请检查磁盘空间和目录权限。"
+                    job["steps"].append({"id": "history", "label": "保存运行记录", "state": "failed",
+                                         "detail": job["historyError"]})
+            finally:
                 self.running_id = None
 
-    def start_task(self, operation, run) -> str:
+    def _start(self, operation, run, *, automatic=False, metadata=None) -> str:
         with self.lock:
-            if self.running_id:
-                raise SyncError("另一个任务正在运行，请等待完成。")
-            job_id = self._new_job(operation, automatic=False)["id"]
+            job_id = self._new_job(operation, automatic=automatic)["id"]
 
         def worker():
+            result = error = None
             try:
                 result = run(lambda *args: self._progress(job_id, *args))
-                self._finish(job_id, result, None)
             except Exception as exc:
-                self._finish(job_id, None, exc)
+                error = exc
+            finally:
+                self._finish(job_id, result, error, metadata)
 
-        threading.Thread(target=worker, name=f"account-{job_id[:8]}", daemon=True).start()
+        try:
+            threading.Thread(target=worker, name=f"{operation}-{job_id[:8]}", daemon=False).start()
+        except Exception as exc:
+            self._finish(job_id, None, exc, metadata)
+            raise SyncError("无法启动任务，请稍后重试。") from exc
         return job_id
+
+    def start_task(self, operation, run) -> str:
+        return self._start(operation, run)
+
+    @staticmethod
+    def _valid_id(value) -> bool:
+        return (isinstance(value, str) and value.strip() == value and bool(value)
+                and not value.startswith(".") and value not in ("current", "previous")
+                and not any(c in value for c in ("/", "\\", "\x00")))
+
+    def _exact_profile(self, account, profile, *, source: bool):
+        # The CLI accepts aliases, prefixes and mtime ranking. None of them are
+        # reliable identities for a background write.
+        roots = (self.layout.code_sessions_dir, self.layout.local_agent_dir)
+        if (not self._valid_id(account) or account == "skills-plugin"
+                or not any(p.name == account and p.is_dir() for root in roots if root.is_dir() for p in root.iterdir())):
+            raise SyncError("账号已变化，请手动选择同步账号。")
+        if any(root.is_symlink() or (root / account).is_symlink() for root in roots):
+            raise SyncError("账号目录含符号链接，已跳过自动同步。")
+        profiles = self.layout.profile_ids_for_account(account)
+        if profile is not None:
+            profiles = [p for p in profiles if p == profile]
+        populated = []
+        for candidate in profiles:
+            if (not self._valid_id(candidate)
+                    or any((root / account / candidate).is_symlink() for root in roots)):
+                raise SyncError("工作区目录无效，请检查账号。")
+            directory = self.layout.code_sessions_dir / account / candidate
+            indexes = list(directory.glob("local_*.json"))
+            if any(index.is_symlink() or not index.is_file() for index in indexes):
+                raise SyncError("会话索引无效，已跳过自动同步。")
+            if indexes:
+                populated.append(candidate)
+        if source and not populated:
+            raise SyncError("来源账号没有可同步的 Code 会话。")
+        choices = populated or profiles
+        if len(choices) != 1:
+            raise SyncError("无法确定唯一的 Code 工作区，请手动选择工作区后同步。")
+        return self.layout.profile_ref(account, choices[0])
 
     def start_sync(
         self,
@@ -212,62 +275,87 @@ class JobManager:
         target_profile: str | None = None,
         automatic: bool = False,
         settle_delay: float = 5.0,
+        check_enabled=None,
     ) -> str:
-        with self.lock:
-            if self.running_id:
-                raise SyncError("Another synchronization task is already running.")
-            job = self._new_job("sync", automatic=automatic)
-            job_id = job["id"]
+        def run(progress):
+            if automatic and source_value == target_value:
+                raise SyncError("来源与目标账号相同。")
+            source = self._exact_profile(source_value, source_profile, source=True)
+            target = self._exact_profile(target_value, target_profile, source=False)
 
-        def worker() -> None:
-            try:
-                source = self.layout.resolve_profile(source_value, source_profile)
-                target = self.layout.resolve_profile(target_value, target_profile)
-                result = run_sync_workflow(
-                    self.layout,
-                    source,
-                    target,
-                    progress=lambda *args: self._progress(job_id, *args),
-                    settle_delay=settle_delay,
-                )
-                self._finish(job_id, result, None)
-            except Exception as exc:
-                self._finish(job_id, None, exc)
+            def check_target():
+                if check_enabled:
+                    check_enabled()
+                if (self.layout.active_account_id() != target_value or not self.ordinary_mode()
+                        or self._exact_profile(source_value, source_profile, source=True) != source
+                        or self._exact_profile(target_value, target_profile, source=False) != target):
+                    raise SyncError("登录账号或工作区已变化，已停止自动同步。")
 
-        threading.Thread(target=worker, name=f"sync-{job_id[:8]}", daemon=True).start()
-        return job_id
+            def report(step, label, state, detail=None):
+                if automatic and state == "running" and step in ("conflicts", "mirror"):
+                    check_target()
+                progress(step, label, state, detail)
+
+            if automatic:
+                check_target()
+            result = run_sync_workflow(
+                self.layout, source, target, progress=report, settle_delay=settle_delay,
+                delete=not automatic, automatic=automatic,
+            )
+            deployment = self.layout.claude_dir.name
+            for key, ref in (("source", source), ("target", target)):
+                result.setdefault(key, {}).update(accountId=ref.account_id, profileId=ref.profile_id,
+                                                   accountKey=deployment + "/" + ref.account_id, deployment=deployment)
+            result["mode"] = "merge" if automatic else "mirror"
+            return result
+
+        metadata = {"mode": "merge" if automatic else "mirror"}
+        for side, account in (("source", source_value), ("target", target_value)):
+            if self._valid_id(account):
+                metadata[side] = {"accountId": account, "deployment": self.layout.claude_dir.name}
+        return self._start("sync", run, automatic=automatic, metadata=metadata)
+
+    def ordinary_mode(self) -> bool:
+        if self.layout.claude_dir.name != "Claude":
+            return False
+        config = self.layout.claude_dir / "claude_desktop_config.json"
+        if not config.exists():
+            return True
+        data = JsonStore(config).read(None)
+        return isinstance(data, dict) and data.get("deploymentMode") != "3p"
 
     def start_restore(self, *, backup_id: str) -> str:
-        with self.lock:
-            if self.running_id:
-                raise SyncError("Another synchronization task is already running.")
-            job = self._new_job("restore", automatic=False)
-            job_id = job["id"]
+        def run(progress):
+            from .workflow import resolve_backup
+            directory, manifest = resolve_backup(self.layout, backup_id)
+            if manifest.get("kind") == "account-import":
+                progress("restore", "恢复账号与记忆", "running")
+                return restore_import(directory, self.layout)
+            return restore_backup_workflow(self.layout, backup_id, progress=progress)
 
-        def worker() -> None:
-            try:
-                from .workflow import resolve_backup
-                directory, manifest = resolve_backup(self.layout, backup_id)
-                if manifest.get("kind") == "account-import":
-                    self._progress(job_id, "restore", "恢复账号与记忆", "running", None)
-                    result = restore_import(directory, self.layout)
-                else:
-                    result = restore_backup_workflow(
-                        self.layout,
-                        backup_id,
-                        progress=lambda *args: self._progress(job_id, *args),
-                    )
-                self._finish(job_id, result, None)
-            except Exception as exc:
-                self._finish(job_id, None, exc)
-
-        threading.Thread(target=worker, name=f"restore-{job_id[:8]}", daemon=True).start()
-        return job_id
+        return self._start("restore", run, metadata={"backupId": backup_id})
 
     def get(self, job_id: str) -> dict[str, Any] | None:
         with self.lock:
-            job = self.jobs.get(job_id)
-            return json.loads(json.dumps(job)) if job else None
+            if job_id in self.jobs:
+                return json.loads(json.dumps(self.jobs[job_id]))
+        # A browser can still be polling after a server restart or cache eviction.
+        if not re.fullmatch(r"[0-9a-f-]{36}", job_id):
+            return None
+        for event in self.history.list():
+            if event.get("jobId") != job_id or event.get("status") not in ("success", "warning", "failed"):
+                continue
+            failed = event["status"] == "failed"
+            if event.get("downloadAvailable") is False:
+                event.pop("downloadUrl", None)
+            return {
+                "id": job_id, "operation": event.get("operation", "sync"), "automatic": event.get("automatic", False),
+                "status": event["status"], "createdAt": event.get("startedAt"), "completedAt": event.get("completedAt"),
+                "steps": [{"id": "history", "label": "任务失败" if failed else "任务已完成",
+                           "state": "failed" if failed else "completed", "detail": event.get("error")}],
+                "result": None if failed else event, "error": event.get("error"),
+            }
+        return None
 
     def latest(self) -> dict[str, Any] | None:
         with self.lock:
@@ -284,6 +372,9 @@ class AutoSyncWatcher:
         self.settings = settings
         self.stop_event = threading.Event()
         self.pending: tuple[str, str] | None = None
+        self.baseline: str | None = None
+        self.candidate: tuple[str, str | None] | None = None
+        self.auto_revision = settings.auto_revision
         self.thread = threading.Thread(target=self._run, name="account-switch-watcher", daemon=True)
 
     def start(self) -> None:
@@ -292,45 +383,74 @@ class AutoSyncWatcher:
     def stop(self) -> None:
         self.stop_event.set()
 
-    def _run(self) -> None:
-        while not self.stop_event.wait(3.0):
-            current = self.layout.active_account_id()
-            if not current:
-                continue
+    def _check_enabled(self) -> None:
+        if (self.stop_event.is_set() or not self.settings.get()["autoSync"]
+                or self.auto_revision != self.settings.auto_revision):
+            raise SyncError("自动同步设置已变化，本次操作已停止。")
+
+    def _tick(self) -> None:
+        if self.pending:
+            job_id, target = self.pending
+            job = self.jobs.get(job_id)
+            if job and job["status"] in {"queued", "running"}:
+                return
+            values: dict[str, Any] = {"lastActiveAccountId": target}
+            if job and job["status"] in {"success", "warning"}:
+                values.update({"lastAutoSyncAt": job.get("completedAt") or iso_now(),
+                               "lastAutoError": job.get("historyError")})
+            else:
+                values["lastAutoError"] = (job or {}).get("error") or "自动同步失败，请手动核对账号。"
+            self.settings.update(values)
+            self.pending = None
+            self.baseline = None  # Do not chain a second switch observed during a write.
+
+        with self.settings.store.lock:
             settings = self.settings.get()
-            previous_active = settings.get("lastActiveAccountId")
-            if not isinstance(previous_active, str) or not previous_active:
+            revision = self.settings.auto_revision
+        current = self.layout.active_account_id()
+        enabled = settings["autoSync"] and self.jobs.ordinary_mode()
+        if not enabled or self.auto_revision != revision:
+            self.baseline = self.candidate = None
+            self.auto_revision = revision
+        if not self.jobs._valid_id(current):
+            self.candidate = None
+            return
+        if not self.baseline or self.baseline == current:
+            # Observe a fresh baseline on startup and when enabled. A persisted
+            # login may be stale after an offline switch or manual import.
+            if settings.get("lastActiveAccountId") != current:
                 self.settings.update({"lastActiveAccountId": current})
-                continue
+            self.baseline = current if enabled else None
+            self.candidate = None
+            return
+        # Confirm two consecutive observations with no intervening manual job.
+        # Checking the marker and reserving the next slot must be atomic.
+        try:
+            with self.jobs.lock:
+                marker = next(reversed(self.jobs.jobs), None)
+                if self.jobs.running_id or (self.candidate and self.candidate[1] != marker):
+                    raise SyncError("换号期间有另一个任务，已跳过自动同步，请手动核对。")
+                if self.candidate != (current, marker):
+                    self.candidate = (current, marker)
+                    return
+                job_id = self.jobs.start_sync(source_value=self.baseline, target_value=current,
+                                              automatic=True, check_enabled=self._check_enabled)
+        except SyncError as exc:
+            self.candidate = None
+            self.baseline = current
+            self.settings.update({"lastActiveAccountId": current, "lastAutoError": str(exc)})
+            return
+        self.candidate = None
+        self.pending = (job_id, current)
 
-            if self.pending:
-                job_id, pending_target = self.pending
-                job = self.jobs.get(job_id)
-                if job and job["status"] in {"queued", "running"}:
-                    continue
-                values: dict[str, Any] = {"lastActiveAccountId": pending_target}
-                if job and job["status"] in {"success", "warning"}:
-                    values.update({"lastAutoSyncAt": iso_now(), "lastAutoError": None})
-                else:
-                    values["lastAutoError"] = (job or {}).get("error", "Automatic synchronization failed.")
-                self.settings.update(values)
-                self.pending = None
-                continue
-
-            if current == previous_active:
-                continue
-            if not settings["autoSync"]:
-                self.settings.update({"lastActiveAccountId": current})
-                continue
+    def _run(self) -> None:
+        while not self.stop_event.is_set():
             try:
-                job_id = self.jobs.start_sync(
-                    source_value=previous_active,
-                    target_value=current,
-                    automatic=True,
-                )
-            except SyncError:
-                continue
-            self.pending = (job_id, current)
+                self._tick()
+            except (OSError, ValueError, RecursionError, SyncError):
+                # A login file may be unavailable while Claude replaces it.
+                self.baseline = self.candidate = None
+            self.stop_event.wait(3.0)
 
 
 class AppContext:

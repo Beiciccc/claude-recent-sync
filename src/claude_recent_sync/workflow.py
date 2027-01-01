@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 import threading
@@ -462,43 +463,141 @@ class JsonStore:
 
     def read(self, default: Any) -> Any:
         with self.lock:
-            value = safe_load_json(self.path)
+            try:
+                value = safe_load_json(self.path)
+            except (ValueError, RecursionError):
+                return default
             return value if value is not None else default
 
     def write(self, value: Any) -> None:
         with self.lock:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            temp_path = self.path.with_suffix(self.path.suffix + ".tmp")
-            with temp_path.open("w", encoding="utf-8") as fh:
-                json.dump(value, fh, indent=2, ensure_ascii=False, sort_keys=True)
-                fh.write("\n")
-            temp_path.replace(self.path)
+            self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            temp_path = self.path.with_name(f".{self.path.name}.{uuid.uuid4().hex}")
+            fd = os.open(temp_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    json.dump(value, fh, indent=2, ensure_ascii=False, sort_keys=True)
+                    fh.write("\n")
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                temp_path.replace(self.path)
+            finally:
+                temp_path.unlink(missing_ok=True)
 
 
 class HistoryStore:
+    # Store only what the activity view needs. A workflow may return an entire
+    # session comparison, process IDs or local project paths alongside the totals.
+    FIELDS = (
+        "jobId", "id", "operation", "automatic", "status", "startedAt", "completedAt",
+        "error", "warning", "mode", "sourceCount", "targetCountBefore", "targetCountAfter",
+        "sourceAccountKey", "targetAccountKey", "backup", "backupId", "size", "packagePath",
+        "downloadUrl", "exactSame", "semanticSame",
+    )
+    ACCOUNT_FIELDS = ("accountId", "profileId", "account_id", "profile_id", "accountKey", "deployment")
+    NUMBERS = {"size", "sourceCount", "targetCountBefore", "targetCountAfter", "projectCount",
+               "transcriptCount", "memoryFileCount", "memoryBytes", "all", "added", "updated",
+               "deleted", "retained", "unchanged", "branchChanged"}
+    FLAGS = {"automatic", "exactSame", "semanticSame", "globalMemoryPresent"}
+    SUBFIELDS = {
+        "source": ACCOUNT_FIELDS,
+        "target": ACCOUNT_FIELDS,
+        "counts": ("all", "added", "updated", "deleted", "retained", "unchanged", "branchChanged"),
+        "context": ("projectCount", "transcriptCount", "memoryFileCount", "memoryBytes",
+                    "globalMemoryPresent", "storage"),
+    }
+
     def __init__(self, path: Path | None = None) -> None:
         self.path = path or app_state_dir() / "history.jsonl"
         self.lock = threading.RLock()
 
+    @classmethod
+    def _summary(cls, item: dict[str, Any]) -> dict[str, Any]:
+        def select(data, keys):
+            summary = {}
+            for key in keys:
+                if key not in data:
+                    continue
+                value = data[key]
+                if key in cls.NUMBERS:
+                    if type(value) is int and value >= 0:
+                        summary[key] = value
+                elif key in cls.FLAGS:
+                    if isinstance(value, bool):
+                        summary[key] = value
+                elif isinstance(value, str):
+                    summary[key] = value[:4096].encode("utf-8", "replace").decode("utf-8")
+            return summary
+
+        result = select(item, cls.FIELDS)
+        for key, fields in cls.SUBFIELDS.items():
+            if isinstance(item.get(key), dict):
+                result[key] = select(item[key], fields)
+        if not re.fullmatch(r"/api/packages/[a-f0-9]{32}\.crsync", result.get("downloadUrl", "")):
+            result.pop("downloadUrl", None)
+        return result
+
     def append(self, item: dict[str, Any]) -> None:
+        line = json.dumps(self._summary(item), ensure_ascii=False, sort_keys=True).encode("utf-8") + b"\n"
         with self.lock:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            with self.path.open("a", encoding="utf-8") as fh:
-                fh.write(json.dumps(item, ensure_ascii=False, sort_keys=True) + "\n")
+            self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            flags = os.O_RDWR | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+            with os.fdopen(os.open(self.path, flags, 0o600), "a+b") as fh:
+                os.fchmod(fh.fileno(), 0o600)
+                # A previous interrupted append must not swallow this event.
+                if fh.seek(0, os.SEEK_END):
+                    fh.seek(-1, os.SEEK_END)
+                    if fh.read(1) != b"\n":
+                        line = b"\n" + line
+                fh.write(line)
+
+    @staticmethod
+    def _newest_lines(fh):
+        """Read the tail only, allowing large legacy records and UTF-8 across blocks."""
+        offset = fh.seek(0, os.SEEK_END)
+        fragments = []
+        while offset:
+            size = min(offset, 65536)
+            offset -= size
+            fh.seek(offset)
+            parts = fh.read(size).split(b"\n")
+            fragments.append(parts.pop())
+            if parts:
+                yield b"".join(reversed(fragments))
+                yield from reversed(parts[1:])
+                fragments = [parts[0]]
+        if fragments:
+            yield b"".join(reversed(fragments))
 
     def list(self, limit: int = 100) -> list[dict[str, Any]]:
+        if limit <= 0:
+            return []
         with self.lock:
-            if not self.path.exists():
+            items = []
+            if self.path.is_symlink():
                 return []
-            items: list[dict[str, Any]] = []
-            for line in self.path.read_text(encoding="utf-8").splitlines():
-                try:
-                    value = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if isinstance(value, dict):
-                    items.append(value)
-            return list(reversed(items[-limit:]))
+            try:
+                stream = self.path.open("rb")
+            except FileNotFoundError:
+                return []
+            with stream:
+                for line in self._newest_lines(stream):
+                    if not line:
+                        continue
+                    try:
+                        value = json.loads(line)
+                    except (ValueError, RecursionError):
+                        continue
+                    if isinstance(value, dict):
+                        item = self._summary(value)
+                        if item.get("operation") == "export":
+                            path = self.path.parent / "exports" / Path(item.get("downloadUrl", "")).name
+                            item["downloadAvailable"] = path.is_file() and not path.is_symlink()
+                        if item:
+                            items.append(item)
+                            if len(items) == limit:
+                                break
+            return items
 
 
 def backup_target(layout: ClaudeLayout, manifest: dict[str, Any]) -> tuple[ClaudeLayout, ProfileRef]:
