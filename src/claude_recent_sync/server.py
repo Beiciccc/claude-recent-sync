@@ -24,13 +24,15 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__
-from .cli import ClaudeLayout, SyncError, default_claude_dir, default_projects_dir
+from .cli import ClaudeLayout, SyncError, default_claude_dir, default_projects_dir, doctor_profile
 from .bundles import MAX_BYTES, check_password, export_bundle, open_bundle, private_dir
+from .storage import package_inventory
 from .transfers import AccountTransfers, restore_import
 from .workflow import (
     HistoryStore,
     JsonStore,
     app_state_dir,
+    health_error,
     iso_now,
     list_backups,
     restore_backup_workflow,
@@ -498,6 +500,36 @@ class AppContext:
             "latestJob": self.jobs.latest(),
         }
 
+    def check_profile(self, key: str, profile: str) -> str:
+        rows = self.transfers.accounts()
+        layout, ref = self.transfers.catalog.resolve(key, profile, rows=rows)
+        target = {"accountId": ref.account_id, "profileId": ref.profile_id, **self.transfers.identity(key, rows)}
+
+        def run(progress):
+            def report(done, total):
+                progress("check", "逐行检查会话转录", "running", f"{done} / {total} 个会话")
+
+            health = doctor_profile(layout, ref, deep=True, progress=report)
+            warning = None if health["ok"] else health_error("完整", health)
+            progress("check", "逐行检查会话转录", "completed",
+                     warning or f"已检查 {health['indexCount']} 个会话")
+            return {"id": uuid.uuid4().hex, "operation": "check", "completedAt": iso_now(),
+                    "status": "warning" if warning else "success", "warning": warning,
+                    "target": target, "targetCountAfter": health["indexCount"], "targetHealth": health}
+
+        return self.jobs.start_task("check", run)
+
+    def remove_copy(self, item_id: str) -> str:
+        def run(progress):
+            progress("cleanup", "核对并移除本机副本", "running")
+            result = self.transfers.remove_copy(item_id)
+            progress("cleanup", "已移除本机副本", "completed", "备份和 Claude 工作区保持不变")
+            return {"id": uuid.uuid4().hex, "operation": "cleanup", "status": "success",
+                    "completedAt": iso_now(), "removedItemId": result["id"], "size": result["size"],
+                    "removedAccountKey": result.get("accountKey")}
+
+        return self.jobs.start_task("cleanup", run)
+
     def export_account(self, body):
         key = str(body.get("source") or "")
         layout, ref = self.transfers.catalog.resolve(key, body.get("sourceProfile"))
@@ -519,7 +551,7 @@ class AppContext:
         if not re.fullmatch(r"[a-f0-9]{32}", upload):
             raise SyncError("无效的上传文件。")
         path = self.state_dir / "uploads" / (upload + ".crsync")
-        if not path.is_file():
+        if path.parent.is_symlink() or path.is_symlink() or not path.is_file():
             raise SyncError("上传文件不存在。")
         token = uuid.uuid4().hex
         destination = private_dir(self.state_dir / "imports") / token
@@ -660,6 +692,11 @@ class AppRequestHandler(BaseHTTPRequestHandler):
             except RecursionError as exc:
                 raise SyncError("项目路径映射无效。") from exc
             return
+        if path == "/api/storage":
+            inventory = package_inventory(self.context.state_dir)
+            inventory["availableBytes"] = shutil.disk_usage(self.context.state_dir).free
+            self.send_json(inventory)
+            return
         if path == "/api/history":
             self.send_json(
                 {
@@ -707,6 +744,17 @@ class AppRequestHandler(BaseHTTPRequestHandler):
             self.upload_package()
             return
         body = self.read_json_body()
+        if path == "/api/check":
+            key = required_text(body, "accountKey", "账号")
+            profile = required_text(body, "profileId", "工作区")
+            job_id = self.context.check_profile(key, profile)
+            self.send_json({"jobId": job_id}, status=HTTPStatus.ACCEPTED)
+            return
+        if path == "/api/storage/remove":
+            item_id = required_text(body, "id", "迁移包编号")
+            job_id = self.context.remove_copy(item_id)
+            self.send_json({"jobId": job_id}, status=HTTPStatus.ACCEPTED)
+            return
         if path == "/api/accounts/email":
             key = required_text(body, "accountKey", "账号")
             account = self.context.transfers.bind_email(key, body.get("email"))

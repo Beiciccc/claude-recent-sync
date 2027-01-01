@@ -14,6 +14,7 @@ from typing import Any
 from .accounts import AccountCatalog, account_context, context_signature, default_selections, project_key
 from .bundles import GLOBAL_NAMES, MAX_MANIFEST_BYTES, PathMapping, materialize_file, private_dir, regular_files, validate_bundle, validate_manifest
 from .cli import ProfileRef, SyncError, file_sha256, index_hashes, local_json_files, safe_load_json
+from .storage import remove_package
 from .workflow import (
     detailed_plan, iso_now, profile_summary, run_sync_workflow,
     require_idle_branches, retained_issues, stale_resume_ids,
@@ -83,10 +84,23 @@ class AccountTransfers:
         return rows
 
     def bind_email(self, key, email):
-        if not any(row["key"] == key for row in self.accounts()):
-            raise SyncError("选中的账号已不存在，请刷新账号列表。")
-        self.catalog.identities.bind(key, email)
-        return next(row for row in self.accounts() if row["key"] == key)
+        with self.lock:
+            if not any(row["key"] == key for row in self.accounts()):
+                raise SyncError("选中的账号已不存在，请刷新账号列表。")
+            self.catalog.identities.bind(key, email)
+            return next(row for row in self.accounts() if row["key"] == key)
+
+    def remove_copy(self, item_id):
+        # The server also serializes this with imports, exports, restores and syncs.
+        with self.lock:
+            result = remove_package(self.state_dir, item_id)
+            key = result.get("accountKey")
+            if key:
+                self.plans = {token: plan for token, plan in self.plans.items()
+                              if plan["params"]["source_key"] != key}
+                if self.catalog.identities.lookup(key).get("emailSource") == "manual":
+                    self.catalog.identities.bind(key, "")
+            return result
 
     def identity(self, key, rows=None):
         if rows is None:
@@ -154,7 +168,7 @@ class AccountTransfers:
         return {"files": sorted(rows, key=lambda row: row["path"]), "counts": counts,
                 "changed": sum(counts[kind] for kind in ("added", "updated", "deleted"))}
 
-    def _package_view(self, key, target_layout, mappings, include_global):
+    def _package_view(self, key, target_layout, mappings, include_global, index_dir):
         pair = self.packages().get(key)
         if pair is None:
             raise SyncError("账号迁移包已不存在，请重新导入。")
@@ -172,15 +186,18 @@ class AccountTransfers:
         keys = [project_key(row["target"]) for row in project_paths]
         if len(keys) != len(set(keys)):
             raise SyncError("多个来源项目映射到相同目录，请调整项目路径。")
-        cache_id = hashlib.sha256(json.dumps([key, mappings, str(target_layout.projects_dir)], sort_keys=True).encode()).hexdigest()
-        index_dir = private_dir(self.state_dir / "previews" / cache_id / "indexes")
-        for p in local_json_files(root / "indexes"):
-            temporary = index_dir / ("." + p.name + "." + uuid.uuid4().hex)
-            try:
-                materialize_file(p, temporary, mapping, index=True)
-                os.replace(temporary, index_dir / p.name)
-            finally:
-                temporary.unlink(missing_ok=True)
+        # Materialize only for the duration of this request. Leaving a deterministic
+        # cache behind would preserve private indexes even after removing a package.
+        records = {item["path"]: item for item in data["files"] if item["path"].startswith("indexes/")}
+        actual = local_json_files(root / "indexes")
+        if len(actual) != len(records):
+            raise SyncError("迁移包会话索引不完整，请重新导入。")
+        for path in actual:
+            record = records.get("indexes/" + path.name)
+            if (not record or path.is_symlink() or path.parent.is_symlink()
+                    or file_sha256(path) != record["sha256"]):
+                raise SyncError("迁移包会话索引校验失败，请重新导入。")
+            materialize_file(path, index_dir / path.name, mapping, index=True)
         ref = ProfileRef(data["accountId"], data["profileId"], index_dir, None)
         scope = dict(data["context"])
         scope.pop("projectRoots", None)
@@ -190,6 +207,15 @@ class AccountTransfers:
 
     def preview(self, source_key=None, target_key=None, source_profile=None, target_profile=None,
                 include_global=True, mappings=None, mode="mirror"):
+        if source_key and source_key.startswith("package:"):
+            with self.lock, tempfile.TemporaryDirectory(dir=self.state_dir, prefix=".preview-") as folder:
+                return self._preview(source_key, target_key, source_profile, target_profile, include_global,
+                                     mappings, mode, Path(folder))
+        return self._preview(source_key, target_key, source_profile, target_profile, include_global,
+                             mappings, mode, None)
+
+    def _preview(self, source_key, target_key, source_profile, target_profile, include_global,
+                 mappings, mode, index_dir):
         if mode not in ("mirror", "merge"):
             raise SyncError("请选择合并或镜像模式。")
         rows = self.accounts()
@@ -226,7 +252,7 @@ class AccountTransfers:
         if is_package:
             source_summary = self.package_summary(source_key, source_profile, rows)
             root, data, mapping, paths, source, scope = self._package_view(
-                source_key, target_layout, mappings or {}, include_global)
+                source_key, target_layout, mappings or {}, include_global, index_dir)
             source_layout = None
             incoming = index_hashes(source.session_dir)
             fingerprint = file_sha256(root / "manifest.json")
@@ -294,7 +320,8 @@ class AccountTransfers:
             raise SyncError("账号数据自比较后已改变，请刷新差异再同步。")
         target_layout, target = self.catalog.resolve(params["target_key"], params["target_profile"])
         if params["source_key"].startswith("package:"):
-            result = self._import(params, target_layout, target, progress, settle_delay)
+            with tempfile.TemporaryDirectory(dir=self.state_dir, prefix=".apply-") as folder:
+                result = self._import(params, target_layout, target, progress, settle_delay, Path(folder))
             result["source"].update(self.identity(params["source_key"]))
             result["target"].update(self.identity(params["target_key"]))
             return result
@@ -315,13 +342,13 @@ class AccountTransfers:
             progress("memory", "核验关联记忆", "completed", f"{context['memoryFileCount']} 个共享项目记忆文件")
         return result
 
-    def _import(self, params, layout, target, progress, settle_delay):
+    def _import(self, params, layout, target, progress, settle_delay, index_dir):
         def emit(key, title, state, detail=None):
             if progress:
                 progress(key, title, state, detail)
 
         root, data, mapping, paths, source, scope = self._package_view(
-            params["source_key"], layout, params["mappings"], params["include_global"])
+            params["source_key"], layout, params["mappings"], params["include_global"], index_dir)
         emit("scan", "验证迁移包", "running")
         validate_bundle(root)
         emit("scan", "验证迁移包", "completed", f"{data['indexCount']} 个会话")
