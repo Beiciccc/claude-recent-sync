@@ -197,3 +197,5 @@
   .summary-line { margin: 8px 0; }
   .options-heading { flex-wrap: wrap; }
 }
+.mapping-actions { flex-wrap: wrap; }
+.mapping-draft { margin: 0 14px 12px; color: var(--warning); font-size: 12.5px; }

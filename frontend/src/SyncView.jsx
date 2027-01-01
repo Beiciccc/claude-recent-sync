@@ -148,15 +148,18 @@ function MappingPanel({ snapshot, selection, disabled, onDraft, onApply, changed
       <ChevronDown className="mapping-chevron" size={16} />项目路径映射
       <span className={missing.length ? "mapping-warning" : ""}>{changed ? "有未检查的路径" : missing.length ? `${missing.length} 个目录待调整` : "目录检查通过"}</span>
     </button>
+    {changed && <p className="mapping-draft" role="status">请先应用或取消路径修改，再切换账号或同步方式。</p>}
     {open && <form onSubmit={(e) => { e.preventDefault(); onApply(selection); }}>
       {sorted.map((row) => <label className="mapping-row" key={row.key}>
         <span title={row.source}>{row.source}</span><ArrowRight size={15} />
-        <input aria-label={`目标路径 ${row.source}`} value={selection.mappings[row.source] ?? row.target} disabled={disabled}
+        <input aria-label={`目标路径 ${row.source}`} pattern="/.+" title="请输入以 / 开头的完整路径" value={selection.mappings[row.source] ?? row.target} disabled={disabled}
           aria-invalid={missing.includes(row.target) && !changed} required
           onChange={(event) => onDraft({ ...selection, mappings: { ...selection.mappings, [row.source]: event.target.value } })} />
       </label>)}
       <div className="mapping-actions">
         <button type="button" className="secondary-button" disabled={disabled} onClick={() => onApply({ ...selection, mappings: {} })}>恢复自动映射</button>
+        {changed && <button type="button" className="secondary-button" disabled={disabled}
+          onClick={() => onApply({ ...selection, mappings: Object.fromEntries(snapshot.projectMappings.map((p) => [p.source, p.target])) })}>取消修改</button>}
         <button type="submit" className="primary-button" disabled={disabled}>应用并检查</button>
       </div>
     </form>}
@@ -244,7 +247,7 @@ export default function SyncView({ snapshot, selection, onSelection, onDraft, on
   const counts = plan.counts;
 
   function select(side, value, profileOnly = false) {
-    const next = { ...selection, mappings: {}, ...(profileOnly
+    const next = { ...selection, mappings: side === "source" ? {} : selection.mappings, ...(profileOnly
       ? { [side + "Profile"]: value }
       : { [side]: value, [side + "Profile"]: null }) };
     if (side === "source" && !profileOnly) next.includeGlobal = false;
@@ -256,7 +259,7 @@ export default function SyncView({ snapshot, selection, onSelection, onDraft, on
     onSelection({ ...selection, source: selection.target, sourceProfile: selection.targetProfile,
       target: selection.source, targetProfile: selection.sourceProfile, mappings: {}, includeGlobal: false });
   }
-  const picker = { snapshot, selection, onSelect: select, onEmail, onInspect, disabled: locked, loading: loading || dirty };
+  const picker = { snapshot, selection, onSelect: select, onEmail, onInspect, disabled: locked || mappingDraft, loading: loading || dirty };
   const impact = [
     ["added", "新增"], ["updated", "更新"], merge ? ["retained", "保留独有"] : ["deleted", "移除入口"], ["unchanged", "一致"],
   ];
@@ -313,14 +316,14 @@ export default function SyncView({ snapshot, selection, onSelection, onDraft, on
         </label>
       </div>}
       {fromPackage && snapshot.projectMappings?.length > 0 &&
-        <MappingPanel key={snapshot.planId} snapshot={snapshot} selection={selection}
+        <MappingPanel key={snapshot.planId || snapshot.generatedAt} snapshot={snapshot} selection={selection}
           disabled={locked} onDraft={onDraft} onApply={onSelection} changed={mappingDraft} />}
       {!dirty && counts.targetAhead > 0 &&
         <button type="button" className="caution-row" onClick={() => setFilter({ tab: "sessions", kind: "targetAhead" })}>
           <AlertCircle size={15} />{counts.targetAhead} 个目标会话的进度较新，写入前请核对
           <ChevronRight size={15} />
         </button>}
-      {!dirty && <div className="summary-line">
+      {!dirty && !snapshot.mappingError && <div className="summary-line">
         <div className="summary-items" role="group" aria-label="会话差异摘要">
           {impact.map(([kind, label]) => (
             <button key={kind} className={`summary-${kind}`} title={`查看${label}的会话`} type="button"
@@ -344,7 +347,7 @@ export default function SyncView({ snapshot, selection, onSelection, onDraft, on
       </div>}
       {!dirty && !changes && !snapshot.blockers.length && <p className="sync-inline"><CheckCircle2 size={16} />
         {merge && counts.retained ? "已包含全部来源会话，目标独有会话保持不变。" : "没有需要写入的差异。"}</p>}
-      {(!dirty || loading) && <Comparison key={selection.mode} snapshot={snapshot} loading={loading} focusFilter={filter} />}
+      {!snapshot.mappingError && (!dirty || loading) && <Comparison key={selection.mode} snapshot={snapshot} loading={loading} focusFilter={filter} />}
     </>}
   </>;
 }

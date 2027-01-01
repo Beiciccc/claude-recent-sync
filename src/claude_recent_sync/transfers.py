@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import Counter
 import tempfile
 import threading
 import time
@@ -17,6 +18,16 @@ from .migration_plan import file_plan, inspect_files, plan_signature
 from .migration_writes import apply_import, atomic_copy, restore_import as restore_import
 from .storage import remove_package
 from .workflow import detailed_plan, iso_now, profile_summary, retained_issues, run_sync_workflow
+
+
+class MappingIssue(SyncError):
+    """A valid package whose destination paths need to be edited."""
+
+    def __init__(self, detail, paths, affected, data):
+        super().__init__(detail)
+        self.paths = paths
+        self.affected = sorted(set(affected))
+        self.has_global = any(record["path"].startswith("global/") for record in data["files"])
 
 
 class AccountTransfers:
@@ -130,11 +141,17 @@ class AccountTransfers:
         for row in project_paths:
             mapping.rules[data["sourceHome"] + "/.claude/projects/" + row["key"]] = (
                 str(target_layout.projects_dir / project_key(row["target"])))
-        keys = [project_key(row["target"]) for row in project_paths]
-        if any(len(key) > 255 for key in keys):
-            raise SyncError("映射后的项目路径过长，请使用较短的目标目录。")
-        if len(keys) != len({key.casefold() for key in keys}):
-            raise SyncError("多个来源项目映射到相同目录，请调整项目路径。")
+        keys = Counter(project_key(row["target"]).casefold() for row in project_paths)
+        too_long = [row["target"] for row in project_paths if len(project_key(row["target"])) > 255]
+        if too_long:
+            raise MappingIssue("映射后的项目目录名过长，请指定较短的目标路径。", project_paths, too_long, data)
+        collisions = [row["target"] for row in project_paths if keys[project_key(row["target"]).casefold()] > 1]
+        if collisions:
+            raise MappingIssue("多个来源项目映射到同一位置，请分别指定不同的目标路径。",
+                               project_paths, collisions, data)
+        missing = [row["target"] for row in project_paths if not Path(row["target"]).is_dir()]
+        if missing:
+            raise MappingIssue("目标项目目录不存在，请先迁移项目文件或调整路径。", project_paths, missing, data)
         # Materialize only for the duration of this request. Leaving a deterministic
         # cache behind would preserve private indexes even after removing a package.
         records = {item["path"]: item for item in data["files"] if item["path"].startswith("indexes/")}
@@ -202,8 +219,19 @@ class AccountTransfers:
         has_global = False
         if is_package:
             source_summary = self.package_summary(source_key, source_profile, rows)
-            root, data, mapping, paths, source, scope = self._package_view(
-                source_key, target_layout, mappings or {}, include_global, index_dir)
+            try:
+                root, data, mapping, paths, source, scope = self._package_view(
+                    source_key, target_layout, mappings or {}, include_global, index_dir)
+            except MappingIssue as issue:
+                # Keep the source and path editor visible; a failed default mapping must
+                # be repairable without touching any target or materializing a file.
+                target_summary = profile_summary(target_layout, target)
+                target_summary.update(self.identity(target_key, rows))
+                return {"accounts": rows, "source": source_summary, "target": target_summary, "plan": empty,
+                        "planId": None, "mode": mode, "context": None, "blockers": [str(issue)],
+                        "projectMappings": issue.paths, "missingPaths": issue.affected, "mappingError": True,
+                        "includeGlobal": include_global, "hasGlobal": issue.has_global, "generatedAt": iso_now(),
+                        "selectedIndexes": None, "sourceSessions": []}
             source_layout = None
             incoming = index_hashes(source.session_dir)
             fingerprint = file_sha256(root / "manifest.json")

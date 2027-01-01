@@ -153,6 +153,17 @@ async function accountFlow({ page, base, btn, label, dialog, audit, scratch }) {
   assert.match(await source.inputValue(), /^package:/);
   assert.equal(await targetCount(), 9);
   await audit("package preview without applying");
+  await btn(/项目路径映射/).click();
+  const path = page.locator(".mapping-row input").first();
+  await path.fill("/Users/demo/" + "example/".repeat(40));
+  assert.equal(await label("目标账号").isDisabled(), true);
+  await btn("应用并检查").click();
+  await page.getByText(/映射后的项目目录名过长/).waitFor();
+  assert.equal(await path.isVisible(), true);
+  assert.equal(await page.locator(".send-button").isDisabled(), true);
+  await btn("恢复自动映射").click();
+  await page.getByRole("tab", { name: /转录与附件/ }).waitFor();
+  console.log("✓ editable mapping failures and reset");
   await btn("本机存储").click();
   await page.locator(".file-import").waitFor();
   await audit("local storage");

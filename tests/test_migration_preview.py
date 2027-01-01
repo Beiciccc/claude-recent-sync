@@ -110,3 +110,20 @@ class MigrationPreviewTests(unittest.TestCase):
         self.assertTrue((self.dest.target.session_dir / "local_concurrent.json").exists())
         self.assertTrue(self.before.exists())
         self.assertFalse(self.attachment.exists())
+
+    def test_long_destination_can_be_repaired_before_materialization(self):
+        project = str(self.source.project)
+        too_long = "/Users/new/" + "work/" * 56 + "project"
+        with patch("claude_recent_sync.transfers.materialize_file") as stage:
+            invalid = self.preview(mappings={project: too_long})
+            stage.assert_not_called()
+        self.assertTrue(invalid["mappingError"])
+        self.assertEqual(invalid["source"]["accountKey"], "package:snapshot")
+        self.assertEqual(invalid["target"]["accountKey"], "Claude/account-b")
+        self.assertEqual(invalid["missingPaths"], [too_long])
+        self.assertEqual(invalid["projectMappings"][0]["source"], project)
+        self.assertIsNone(invalid["planId"])
+        self.assertFalse(self.dest.layout.backup_root.exists())
+        repaired = self.preview(mappings={project: str(self.dest.project)})
+        self.assertTrue(repaired["planId"])
+        self.assertEqual(repaired["blockers"], [])
