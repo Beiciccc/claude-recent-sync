@@ -29,6 +29,7 @@ from .cli import (
     MAX_TRANSCRIPT_LINE_BYTES, ClaudeLayout, ProfileRef, SyncError, file_sha256, file_stamp,
     inspect_transcript, read_session_index, valid_component,
 )
+from .shared_files import LINK_FIELDS
 from .workflow import iso_now
 
 MAGIC = b"CRSYNC1\n"
@@ -39,7 +40,6 @@ MAX_INDEX_BYTES = 32 * 1024 ** 2
 MAX_MEMBERS = 200_000  # Includes manifest.json.
 GLOBAL_NAMES = {"CLAUDE.md", "rules", "commands", "agents", "skills", "codex-context"}
 PATH_FIELDS = {"cwd", "originCwd", "projectPath", "fullPath", "worktreePath", "originalCwd", "transcriptPath"}
-LINK_FIELDS = {"parentSessionId", "forkedFromSessionId", "previousSessionId", "priorSessionIds", "resumeSessionId"}
 LINK_MARKERS = tuple(f'"{key}"'.encode() for key in LINK_FIELDS | {"agentId"})
 
 

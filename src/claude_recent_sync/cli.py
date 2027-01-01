@@ -452,6 +452,10 @@ class ClaudeLayout:
         return max(candidates, key=score)
 
     def build_transcript_index(self, *, requested: set[str] | None = None) -> dict[str, Path]:
+        return {identifier: paths[0] for identifier, paths in self.transcript_candidates(requested=requested).items()
+                if len(paths) == 1}
+
+    def transcript_candidates(self, *, requested: set[str] | None = None) -> dict[str, list[Path]]:
         """Find primary sessions before nested branches, without following links.
 
         Previews normally find every requested ID in project roots. Only scan
@@ -465,7 +469,7 @@ class ClaudeLayout:
         except (FileNotFoundError, NotADirectoryError):
             return {}
 
-        candidates: dict[str, Path | None] = {}
+        candidates: dict[str, list[Path]] = {}
         primary_ids: set[str] = set()
         folders = projects
         while folders:
@@ -482,7 +486,7 @@ class ClaudeLayout:
                                 if identifier in primary_ids or (requested is not None and identifier not in requested):
                                     continue
                                 # Equal-priority duplicates cannot be resolved safely by directory order.
-                                candidates[identifier] = None if identifier in candidates else Path(entry.path)
+                                candidates.setdefault(identifier, []).append(Path(entry.path))
                 except (FileNotFoundError, NotADirectoryError):
                     continue
             if folders is projects:
@@ -490,7 +494,7 @@ class ClaudeLayout:
                 if requested is not None and requested <= primary_ids:
                     break
             folders = children
-        return {identifier: path for identifier, path in candidates.items() if path is not None}
+        return candidates
 
 
 def looks_like_uuid(value: str) -> bool:

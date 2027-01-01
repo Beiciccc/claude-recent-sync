@@ -10,14 +10,22 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from .cli import ClaudeLayout, ProfileRef, SyncError, doctor_profile, file_sha256, index_hashes
+from .cli import ClaudeLayout, ProfileRef, SyncError, doctor_profile, file_sha256, file_stamp, index_hashes, profile_links
+from .shared_files import projected_health, protect_deletions, references, related_ids
 
 
 def _signature(directory: Path, manifest: dict, target: ProfileRef, incoming: dict,
-               before: dict, context: list[dict]) -> str:
+               before: dict, context: list[dict], layout: ClaudeLayout) -> str:
     # The old index-only format has no manifest checksums. Include the actual
     # incoming bytes in both formats, as well as the destination's current bytes.
-    values = [str(directory), manifest, file_sha256(directory / "manifest.json"),
+    source = ProfileRef("backup", directory.name, directory / "target-before-sync", None)
+    links = [(link.index.name, link.identifier, str(link.transcript),
+              file_stamp(link.transcript.lstat()) if link.transcript else None)
+             for link in profile_links(layout, source)]
+    ids = {sid for row in context for sid in related_ids(row["relative"])}
+    owners = {sid: sorted((ref.workspace, ref.index, ref.digest) for ref in refs)
+              for sid, refs in references(layout, ids).items()}
+    values = [str(directory), manifest, file_sha256(directory / "manifest.json"), links, owners,
               target.account_id, target.profile_id, str(target.session_dir.resolve()),
               incoming, before, context]
     return hashlib.sha256(json.dumps(values, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
@@ -30,10 +38,10 @@ class RestoreReview:
     expires_at: float
 
     def verify(self, directory: Path, manifest: dict, target: ProfileRef, incoming: dict,
-               before: dict, context: list[dict]) -> None:
+               before: dict, context: list[dict], *, layout: ClaudeLayout) -> None:
         # Called *inside* the worker with the exact inventory passed on to the
         # transaction. A fresh scan must not silently replace what was reviewed.
-        if self.signature != _signature(directory, manifest, target, incoming, before, context):
+        if self.signature != _signature(directory, manifest, target, incoming, before, context, layout):
             raise SyncError("备份、目标工作区或共享文件在预览后已改变，请重新核对恢复差异。")
 
 
@@ -83,6 +91,9 @@ class RestorePreviews:
             from .migration_writes import restore_context
 
             context = restore_context(directory, layout, manifest)
+            protect_deletions(layout, target, context)
+            health = projected_health(layout, source, context, directory / "context-before")
+            gaps = backup_gaps(health, incoming, before)
             for row in context:
                 if row["beforeSha256"] is None:
                     shared["added"] += 1
@@ -111,7 +122,7 @@ class RestorePreviews:
         ]
         token = None
         if changed or context:
-            token = self._store(backup_id, _signature(directory, manifest, target, incoming, before, context))
+            token = self._store(backup_id, _signature(directory, manifest, target, incoming, before, context, layout))
         deployment = layout.claude_dir.name
         return {
             "backupId": backup_id, "restorePlanId": token, "retainedMissing": sorted(gaps),

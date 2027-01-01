@@ -16,11 +16,13 @@ from typing import Callable
 
 from .bundles import GLOBAL_NAMES, valid_payload_path
 from .cli import (
-    ClaudeLayout, ProfileRef, SyncError, check_profile_path, file_sha256, index_hashes, utc_stamp,
+    ClaudeLayout, ProfileRef, SyncError, check_profile_path, doctor_profile, file_sha256, index_hashes, utc_stamp,
 )
 from .restore_preview import RestoreReview
+from .shared_files import projected_health, protect_deletions, references, related_ids
 from .workflow import (
-    backup_target, detailed_plan, iso_now, require_idle_branches, resolve_backup, stale_resume_ids,
+    backup_gaps, backup_target, detailed_plan, gap_warning, iso_now, require_idle_branches, resolve_backup,
+    stale_resume_ids, unchanged_gaps, unresolved,
     validate_backup_indexes,
 )
 
@@ -204,10 +206,23 @@ def _snapshot(layout, source, target, initial, rows, before, after, changes, *, 
         raise
 
 
-def _rollback(applied: list[_Change], backup: Path) -> int:
+def _rollback(applied: list[_Change], backup: Path, layout, original_refs, ids) -> int:
     failed = 0
+    protected = None
     for change in reversed(applied):
         try:
+            # Indexes were written last, so we see the actual surviving indexes,
+            # including external edits and new aliases, before touching their files.
+            if change.section == "context-before":
+                if protected is None:
+                    try:
+                        current_refs = references(layout, ids)
+                        protected = {sid for sid in ids if current_refs[sid] - original_refs[sid]}
+                    except (SyncError, OSError):
+                        protected = ids
+                if related_ids(change.relative) & protected:
+                    failed += 1
+                    continue
             destination = change.destination
             current, version = _verified_version(destination)
             if current == change.before:
@@ -237,6 +252,9 @@ def _transaction(*, layout, source, target, initial, stage, rows, incoming, befo
     home = layout.projects_dir.parent
     changes = [_Change(home, stage, "context-before", row["relative"], row["beforeSha256"], row["sha256"])
                for row in rows]
+    ids = {sid for row in rows for sid in related_ids(row["relative"])}
+    original_refs = references(layout, ids)
+    protect_deletions(layout, target, rows)
     conflicts = stale_resume_ids(initial)
     for change in changes:
         path = Path(change.relative)
@@ -264,6 +282,7 @@ def _transaction(*, layout, source, target, initial, stage, rows, incoming, befo
 
     def check_results():
         check_indexes(after)
+        protect_deletions(layout, target, rows)
         for change in changes:
             if change.section == "context-before" and _digest(change.destination) != change.after:
                 raise SyncError("写入后的上下文或记忆已改变，请检查并重新比较。")
@@ -272,6 +291,9 @@ def _transaction(*, layout, source, target, initial, stage, rows, incoming, befo
     # each write because backups and the final delayed verification can be slow.
     check_indexes(before)
     require_idle_branches(target, conflicts)
+    protect_deletions(layout, target, rows)
+    if references(layout, ids) != original_refs:
+        raise SyncError("备份期间共享转录的引用已改变，请刷新比较。")
     applied = []
     try:
         for change in changes:
@@ -295,7 +317,7 @@ def _transaction(*, layout, source, target, initial, stage, rows, incoming, befo
             verify()
             check_results()
     except BaseException as exc:
-        failed = _rollback(applied, backup)
+        failed = _rollback(applied, backup, layout, original_refs, ids)
         if failed:
             raise SyncError(f"有 {failed} 个文件未能安全回滚，请检查备份 {backup}") from exc
         raise
@@ -351,7 +373,16 @@ def restore_import(backup: Path, layout: ClaudeLayout, create_safety_backup=True
     stage = directory / "context-before"
     rows = restore_context(directory, layout, data, guarded=not create_safety_backup)
     if review is not None:
-        review.verify(directory, data, target, incoming, before, rows)
+        review.verify(directory, data, target, incoming, before, rows, layout=layout)
+    protect_deletions(layout, target, rows)
+    allowed = backup_gaps(projected_health(layout, source, rows, stage), incoming, before)
+    health = {}
+
+    def verify_restore():
+        health.update(doctor_profile(layout, target))
+        if not unchanged_gaps(health, allowed, index_hashes(target.session_dir), before):
+            raise SyncError("恢复后的会话缺少有效转录，已停止恢复。")
+
     if not create_safety_backup:
         # Legacy callers could request automatic rollback. Never guess which
         # indexes this import wrote if the snapshot predates post-write hashes.
@@ -363,11 +394,13 @@ def restore_import(backup: Path, layout: ClaudeLayout, create_safety_backup=True
     initial = detailed_plan(source, target)
     safety = _transaction(layout=layout, source=source, target=target, initial=initial, stage=stage,
                           rows=rows, incoming=incoming, before=before, delete=True,
-                          verify=None, copy=atomic_copy, restoring=True)
+                          verify=verify_restore, copy=atomic_copy, restoring=True)
     if not create_safety_backup:
         shutil.rmtree(safety, ignore_errors=True)
     return {
-        "id": uuid.uuid4().hex, "operation": "restore", "status": "success", "startedAt": started,
+        "id": uuid.uuid4().hex, "operation": "restore", "startedAt": started,
+        "status": "success" if health["ok"] else "warning", "targetHealth": health,
+        "warning": gap_warning(len(unresolved(health))),
         "completedAt": iso_now(), "backupId": backup.name, "backup": str(safety) if create_safety_backup else None,
         "target": {"accountId": target.account_id, "profileId": target.profile_id,
                    "deployment": layout.claude_dir.name, "accountKey": f"{layout.claude_dir.name}/{target.account_id}"},

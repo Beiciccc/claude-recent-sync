@@ -835,7 +835,7 @@ def restore_backup_workflow(
     incoming = validate_backup_indexes(backup_dir, manifest)
     before = index_hashes(target.session_dir)
     if review is not None:
-        review.verify(backup_dir, manifest, target, incoming, before, [])
+        review.verify(backup_dir, manifest, target, incoming, before, [], layout=layout)
     allowed = backup_gaps(doctor_profile(layout, source), incoming, before)
     emit("scan", "校验备份", "completed", f"发现 {len(incoming)} 个会话")
     plan_detail = detailed_plan(source, target)
