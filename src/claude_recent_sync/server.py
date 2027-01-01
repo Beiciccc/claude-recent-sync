@@ -985,11 +985,14 @@ def run_ui(
     except OSError as exc:
         raise SyncError(f"Cannot start the local interface on {host}:{port}: {exc}") from exc
 
+    # Port 0 asks the OS to choose a free port. Use the bound address for
+    # the browser, the startup message and any login item configured via the UI.
+    context.port = server.server_port
     context.watcher.start()
-    url = f"http://{host}:{port}"
+    url = f"http://{host}:{context.port}"
     if open_browser:
         threading.Timer(0.35, lambda: webbrowser.open(url)).start()
-    print(f"Claude Recent Sync is running at {url}")
+    print(f"Claude Recent Sync is running at {url}", flush=True)
     try:
         server.serve_forever(poll_interval=0.25)
     except KeyboardInterrupt:
@@ -1002,8 +1005,9 @@ def run_ui(
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Launch the Claude Recent Sync local interface.")
+    parser.add_argument("--version", action="version", version=f"claude-recent-sync-ui {__version__}")
     parser.add_argument("--host", default=DEFAULT_HOST)
-    parser.add_argument("--port", type=int, default=DEFAULT_PORT)
+    parser.add_argument("--port", type=int, default=DEFAULT_PORT, help="Loopback port (0 selects a free port).")
     parser.add_argument("--no-browser", action="store_true")
     parser.add_argument("--claude-dir", type=Path, default=default_claude_dir())
     parser.add_argument("--projects-dir", type=Path, default=default_projects_dir())

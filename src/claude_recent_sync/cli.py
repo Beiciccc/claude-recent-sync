@@ -1017,6 +1017,7 @@ def command_ui(args: argparse.Namespace) -> int:
         open_browser=not args.no_browser,
         claude_dir=args.claude_dir,
         projects_dir=args.projects_dir,
+        state_dir=args.state_dir,
     )
 
 
@@ -1100,7 +1101,8 @@ def build_parser() -> argparse.ArgumentParser:
     ui_parser = subparsers.add_parser("ui", help="Launch the local visual interface.")
     add_common_path_args(ui_parser)
     ui_parser.add_argument("--host", default="127.0.0.1")
-    ui_parser.add_argument("--port", type=int, default=47631)
+    ui_parser.add_argument("--port", type=int, default=47631, help="Loopback port (0 selects a free port).")
+    ui_parser.add_argument("--state-dir", type=Path, help="Local settings and migration package directory.")
     ui_parser.add_argument("--no-browser", action="store_true")
     ui_parser.set_defaults(func=command_ui)
 
