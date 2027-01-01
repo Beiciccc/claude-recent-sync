@@ -11,6 +11,7 @@ import { EmailDialog, PackageDialog, SettingsView } from "./Preferences";
 import RestoreDialog from "./RestoreDialog";
 import Storage, { RemoveDialog } from "./Storage";
 import SyncView, { HealthDialog, SyncReview } from "./SyncView";
+import { useActivity } from "./useActivity.js";
 import { eventTitle, TaskDialog, useTasks } from "./Tasks";
 import { AppMark, Avatar, canFocus, Dialog, IconButton, trapTab } from "./ui";
 
@@ -96,18 +97,41 @@ export default function App() {
   const sidebarRef = useRef(null);
   const sidebarToggled = useRef(false);
   const drawerWasOpen = useRef(false);
-  const task = useTasks((job) => {
-    const next = selectionForJob(selection, job);
-    if (job.status === "success" && job.operation === "import") navigate("sync");
+  const [refreshQueued, setRefreshQueued] = useState(false);
+  const [loginChanged, setLoginChanged] = useState(false);
+  const task = useTasks((job, external) => {
+    // Another tab's import must not replace this tab's chosen source or drafts.
+    const next = external && job.operation === "import" ? selection : selectionForJob(selection, job);
+    if (!external && job.status === "success" && job.operation === "import") navigate("sync");
     if (job.operation === "cleanup" || job.operation === "export" || job.operation === "import") {
       setRevision((n) => n + 1);
     }
-    loadState(next);
+    if (external && (mappingDraft || dialog)) setRefreshQueued(true);
+    else loadState(next);
     loadHistory(true);
   });
   const showProgress = task.job && !task.minimized && !dialog;
   const modalOpen = Boolean(showProgress || dialog);
-  const busy = task.active || pending;
+  const service = useActivity({
+    snapshot: state, jobId: task.job?.id,
+    onChange(activity, changes) {
+      if (changes.version) return;
+      if (changes.jobStarted && !requestLock.current && !task.active && !modalOpen) {
+        task.follow(activity.latestJob, true);
+        return;
+      }
+      if (changes.accounts) setLoginChanged(true);
+      if (changes.jobFinished || changes.settings || changes.reconnected || changes.restarted || changes.accounts) {
+        setRefreshQueued(true);
+      }
+    },
+  });
+  const busy = task.active || pending || service.versionChanged;
+  useEffect(() => {
+    if (!refreshQueued || busy || modalOpen || mappingDraft || refreshing || service.offline) return;
+    setRefreshQueued(false);
+    refresh();
+  }, [refreshQueued, busy, modalOpen, mappingDraft, refreshing, service.offline]);
 
   function navigate(id, eventId = null) {
     setInitialEventId(eventId);
@@ -145,9 +169,21 @@ export default function App() {
     setError("");
     try {
       const useBody = next.selectedIndexes != null || Object.keys(next.mappings).length > 0;
-      const payload = useBody
-        ? await apiRequest("/api/preview", { method: "POST", token: state.csrfToken, body: next, signal: request.signal })
-        : await apiRequest(previewUrl(next), { signal: request.signal });
+      let payload;
+      if (useBody) {
+        const readPreview = (token) => apiRequest("/api/preview", {
+          method: "POST", token, body: next, signal: request.signal,
+        });
+        try { payload = await readPreview(state.csrfToken); }
+        catch (err) {
+          if (err.status !== 403) throw err;
+          // Refresh a rotated token only for a read-only preview. Never replay a write.
+          const renewed = await apiRequest("/api/state", { signal: request.signal });
+          payload = await readPreview(renewed.csrfToken);
+        }
+      } else {
+        payload = await apiRequest(previewUrl(next), { signal: request.signal });
+      }
       if (request.signal.aborted) return;
       setState(payload);
       setSelection({ ...next, selectedIndexes: payload.selectedIndexes ?? null, source: payload.source?.accountKey || null, sourceProfile: payload.source?.profileId || null,
@@ -249,7 +285,14 @@ export default function App() {
       return undefined;
     }
     drawerWasOpen.current = true;
-    drawerClose.current?.focus();
+    let frame;
+    let tries = 0;
+    const focusDrawer = () => {
+      if (document.activeElement !== document.body && document.activeElement !== menuButton.current) return;
+      drawerClose.current?.focus();
+      if (document.activeElement !== drawerClose.current && tries++ < 4) frame = requestAnimationFrame(focusDrawer);
+    };
+    focusDrawer();
     const onKey = (event) => {
       if (event.key === "Tab" && sidebarRef.current && !document.querySelector(".modal-backdrop")) {
         trapTab(event, sidebarRef.current);
@@ -257,12 +300,19 @@ export default function App() {
       if (event.key === "Escape" && !document.querySelector(".modal-backdrop")) setDrawerOpen(false);
     };
     document.addEventListener("keydown", onKey);
-    return () => document.removeEventListener("keydown", onKey);
+    return () => {
+      window.cancelAnimationFrame(frame);
+      document.removeEventListener("keydown", onKey);
+    };
   }, [drawerOpen]);
 
   // A submission owns the controls until the server accepts it. A failed POST
   // is never re-sent automatically: the server may have already started a job.
   async function submit(path, body, operation, { reportHere = true } = {}) {
+    if (service.versionChanged) {
+      setDialog(null);
+      return;
+    }
     if (task.active || requestLock.current) return;
     requestLock.current = true;
     setPending(true);
@@ -360,7 +410,8 @@ export default function App() {
   const page = views.find((item) => item.id === view);
   const exportDisabled = busy || dirty || !state.source?.sessionCount || !state.source?.health.ok ||
     state.source.accountKey.startsWith("package:");
-  const offline = task.connectionError || error.includes("本机服务");
+  const offline = service.offline || task.connectionError || error.includes("本机服务");
+  const activeLogin = state.accounts.find((row) => row.key === state.activity?.activeAccountKey);
   const usePackage = (key) => {
     navigate("sync");
     loadState({ ...selection, source: key, sourceProfile: null, includeGlobal: false,
@@ -446,6 +497,22 @@ export default function App() {
           <h1 tabIndex={-1}>{page.label}</h1>
           <p>{page.intro}</p>
         </div>
+        {service.versionChanged && <div className="service-change" role="alert">
+          <RefreshCw size={16} /><span>本机服务已更新。请重新载入界面后继续。</span>
+          <button type="button" className="secondary-button" onClick={() => window.location.reload()}>重新载入</button>
+        </div>}
+        {service.offline && !error && !service.versionChanged && <div className="service-change" role="status">
+          <AlertCircle size={16} /><span>与本机服务的连接已中断。已保留当前选择，正在尝试重连。</span>
+        </div>}
+        {loginChanged && view === "sync" && !refreshQueued && !refreshing && <div className="service-change" role="status">
+          <AlertCircle size={16} /><span>Claude 登录状态已变化。请核对目标账号。</span>
+          {activeLogin && activeLogin.key !== selection.target && <button type="button" className="secondary-button"
+            disabled={busy || mappingDraft} onClick={() => {
+              setLoginChanged(false);
+              loadState({ ...selection, target: activeLogin.key, targetProfile: null });
+            }}>使用当前登录账号</button>}
+          <IconButton label="关闭账号提示" onClick={() => setLoginChanged(false)}><X size={15} /></IconButton>
+        </div>}
         {error && <div className="error-banner" role="alert">
           <AlertCircle size={17} /><span>{error}</span>
           {dirty && <button type="button" className="secondary-button" onClick={() => loadState(emptySelection())}>重新选择</button>}
@@ -464,7 +531,7 @@ export default function App() {
           onScope={() => setDialog({ type: "scope", snapshot: state })}
           onEmail={(account) => setDialog({ type: "email", account })} onInspect={(account) => setDialog({ type: "health", account })}
           onReview={(snapshot) => setDialog({ type: "review", snapshot })} onImport={showImport} onExport={showExport}
-          onRefresh={refresh} loading={refreshing} busy={busy} dirty={dirty} mappingDraft={mappingDraft} error={error} />}
+          onRefresh={refresh} loading={refreshing} busy={busy || service.offline} dirty={dirty} mappingDraft={mappingDraft} error={error} />}
         {view === "history" && <HistoryView data={historyData} initialEventId={initialEventId} onClearInitialEvent={() => setInitialEventId(null)}
           accounts={state.accounts} onReveal={(path) => submit("/api/reveal", { path })}
           onRestore={(backup) => setDialog({ type: "restore", backup })} busy={busy} />}

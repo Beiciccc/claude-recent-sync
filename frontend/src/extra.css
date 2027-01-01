@@ -93,3 +93,6 @@
 .restore-added { color: var(--success); }
 .restore-updated { color: var(--info); }
 .restore-dialog p { font-size: 13px; }
+.service-change { display: flex; align-items: center; flex-wrap: wrap; margin: 0 0 16px; gap: 8px; padding: 10px 14px; border-radius: 12px; color: var(--warning); background: var(--warning-soft); font-size: 13px; }
+.service-change > span { flex: 1; min-width: min(15em,80%); }
+.service-change .secondary-button { min-height: 30px; font-size: 12.5px; }

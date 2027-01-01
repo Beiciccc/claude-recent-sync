@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import errno
+import hashlib
 import json
 import mimetypes
 import os
@@ -10,6 +11,7 @@ import re
 import secrets
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -18,6 +20,7 @@ import urllib.parse
 import uuid
 import webbrowser
 from datetime import datetime
+from functools import lru_cache
 from http import HTTPStatus
 from http.client import HTTPConnection, HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -25,7 +28,10 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__
-from .cli import ClaudeLayout, SyncError, default_claude_dir, default_projects_dir, doctor_profile
+from .cli import (
+    ClaudeLayout, SyncError, default_claude_dir, default_projects_dir, doctor_profile,
+    file_stamp, safe_load_json, valid_component,
+)
 from .bundles import MAX_BYTES, check_password, export_bundle, open_bundle, private_dir
 from .restore_preview import RestorePreviews
 from .storage import package_inventory
@@ -366,11 +372,20 @@ class JobManager:
             }
         return None
 
-    def latest(self) -> dict[str, Any] | None:
+    @staticmethod
+    def summary(job: dict[str, Any] | None) -> dict[str, Any] | None:
+        if job is None:
+            return None
+        return {key: job[key] for key in ("id", "operation", "status", "automatic")}
+
+    def latest(self, *, summary: bool = False) -> dict[str, Any] | None:
         with self.lock:
             if not self.jobs:
                 return None
             job = next(reversed(self.jobs.values()))
+            if summary:
+                # Do not even serialize the step details or results on the polling path.
+                return self.summary(job)
             return json.loads(json.dumps(job))
 
 
@@ -462,11 +477,33 @@ class AutoSyncWatcher:
             self.stop_event.wait(3.0)
 
 
+def _metadata_stamp(path: Path) -> tuple[int, ...] | None:
+    try:
+        info = path.lstat()
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    return file_stamp(info) if stat.S_ISREG(info.st_mode) else None
+
+
+@lru_cache(maxsize=16)
+def _login_field(path: Path, stamp: tuple[int, ...] | None, field: str) -> str | None:
+    # Cache only the selected value for this file version, never a full Claude config.
+    if stamp is None:
+        return None
+    data = safe_load_json(path)
+    value = data.get(field) if isinstance(data, dict) else None
+    if field == "deploymentMode":
+        return "3p" if value == "3p" else None
+    return value if valid_component(value) and len(value) <= 255 else None
+
+
 class AppContext:
     def __init__(self, layout: ClaudeLayout, *, port: int, state_dir: Path | None = None) -> None:
         self.layout = layout
         self.port = port
         self.csrf_token = secrets.token_urlsafe(32)
+        # A public incarnation ID changes on restart, independently of the private CSRF token.
+        self.server_id = uuid.uuid4().hex
         self.state_dir = private_dir(state_dir or app_state_dir())
         if state_dir is not None:
             layout.backup_root = self.state_dir / "backups"
@@ -479,6 +516,40 @@ class AppContext:
         current = layout.active_account_id()
         if current and not self.settings.get().get("lastActiveAccountId"):
             self.settings.update({"lastActiveAccountId": current})
+
+    def activity(self) -> dict[str, Any]:
+        """Cheap hints for visible windows. Never generate a preview or read session data here."""
+        return self._activity(self.jobs.latest(summary=True))
+
+    def _activity(self, job: dict[str, Any] | None) -> dict[str, Any]:
+        primary = self.layout.claude_dir
+        roots = [primary]
+        if primary.name in {"Claude", "Claude-3p"}:
+            roots = [primary.with_name("Claude"), primary.with_name("Claude-3p")]
+        signed_in = []
+        for root in roots:
+            if root.is_symlink():
+                continue
+            path = root / "cowork-enabled-cli-ops.json"
+            account = _login_field(path, _metadata_stamp(path), "ownerAccountId")
+            if account:
+                signed_in.append(f"{root.name}/{account}")
+        active = signed_in[0] if signed_in else None
+        if len(signed_in) > 1:
+            config = roots[0] / "claude_desktop_config.json"
+            if _login_field(config, _metadata_stamp(config), "deploymentMode") == "3p":
+                active = signed_in[1]
+
+        # A revision includes display labels and the login item, but neither the
+        # actual labels nor possibly sensitive settings/errors are returned here.
+        revision = (_metadata_stamp(self.settings.store.path), launch_agent_path().exists(),
+                    _metadata_stamp(self.state_dir / "account-emails.json"))
+        return {
+            "version": __version__, "serverId": self.server_id,
+            "activeAccountKey": active, "signedInKeys": signed_in,
+            "settingsRevision": hashlib.blake2s(repr(revision).encode(), digest_size=12).hexdigest(),
+            "latestJob": job,
+        }
 
     def state(self, query: dict[str, list[str]]) -> dict[str, Any]:
         source_value = first_query_value(query, "source", None)
@@ -501,11 +572,13 @@ class AppContext:
             mode=first_query_value(query, "mode", "mirror"),
             selected_indexes=query.get("selectedIndexes"),
         )
+        latest = self.jobs.latest()
         return snapshot | {
             "csrfToken": self.csrf_token,
             "version": __version__,
             "settings": self.settings.get(),
-            "latestJob": self.jobs.latest(),
+            "latestJob": latest,
+            "activity": self._activity(self.jobs.summary(latest)),
         }
 
     def check_profile(self, key: str, profile: str) -> str:
@@ -711,6 +784,9 @@ class AppRequestHandler(BaseHTTPRequestHandler):
     def handle_get(self, path: str, query_string: str) -> None:
         if path == "/api/ping":
             self.send_json({"app": "claude-recent-sync", "version": __version__})
+            return
+        if path == "/api/activity":
+            self.send_json(self.context.activity())
             return
         if path == "/api/state":
             try:

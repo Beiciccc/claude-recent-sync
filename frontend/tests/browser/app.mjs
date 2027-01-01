@@ -10,11 +10,14 @@ import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import AxeBuilder from "@axe-core/playwright";
-import { chromium } from "playwright";
+import { chromium, firefox, webkit } from "playwright";
 
 const root = fileURLToPath(new URL("../../../", import.meta.url));
 const availableChrome = existsSync("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome");
-const browser = await chromium.launch(availableChrome ? { channel: "chrome" } : {});
+const engine = process.env.CRS_BROWSER || "chromium";
+const browserType = { chromium, firefox, webkit }[engine];
+if (!browserType?.launch) throw new Error("CRS_BROWSER must be chromium, firefox or webkit");
+const browser = await browserType.launch(availableChrome && engine === "chromium" ? { channel: "chrome" } : {});
 
 async function session(scenario, width, height, colorScheme, test) {
   const scratch = await mkdtemp(join(tmpdir(), "crsync-qa-"));
@@ -22,6 +25,9 @@ async function session(scenario, width, height, colorScheme, test) {
     { cwd: root, env: { ...process.env, HOME: scratch }, stdio: ["ignore", "pipe", "inherit"] });
   const exit = once(service, "exit");
   const lines = createInterface({ input: service.stdout });
+  // Subscribe before waiting for a browser. Firefox can take longer to open
+  // a window than the demo takes to print its one and only readiness line.
+  const ready = Promise.race([once(lines, "line").then(([line]) => line), exit.then(() => null)]);
   const context = await browser.newContext({
     viewport: { width, height }, locale: "zh-CN", colorScheme, reducedMotion: "reduce",
   });
@@ -42,7 +48,7 @@ async function session(scenario, width, height, colorScheme, test) {
     console.log("✓", stage);
   }
   try {
-    const base = await Promise.race([once(lines, "line").then(([line]) => line), exit.then(() => null)]);
+    const base = await ready;
     assert.match(base, /^http:\/\/127\.0\.0\.1:\d+$/);
     assert.notEqual(new URL(base).port, "47631");
     await page.goto(base);
@@ -216,7 +222,9 @@ try {
   await session("single", 390, 844, "dark", async ({ page, btn, audit }) => {
     await page.locator(".welcome-guide").waitFor();
     await audit("one local account");
-    await btn("打开侧栏").click();
+    await btn("打开侧栏").focus();
+    await page.keyboard.press("Enter");
+    await page.waitForFunction(() => document.activeElement?.getAttribute("aria-label") === "关闭侧栏");
     await btn("设置").click();
     await page.getByRole("switch", { name: "普通模式换号自动同步" }).click();
     await btn("取消").click();

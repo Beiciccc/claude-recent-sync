@@ -22,12 +22,14 @@ export function useTasks(onFinished) {
   const [minimized, setMinimized] = useState(false);
   const [connectionError, setConnectionError] = useState(null);
   const [retry, setRetry] = useState(0);
+  const external = useRef(false);
   const onFinish = useRef(onFinished);
   onFinish.current = onFinished;
   const active = Boolean(job?.id && !terminalStatuses.has(job.status));
   const id = job?.id;
 
   function follow(next, background = false) {
+    external.current = background;
     setConnectionError(null);
     setMinimized(background);
     setJob(next);
@@ -48,7 +50,7 @@ export function useTasks(onFinished) {
           const missing = { id, status: "unknown", operation: job.operation, error: err.message, steps: [] };
           setConnectionError(null);
           setJob(missing);
-          onFinish.current(missing);
+          onFinish.current(missing, external.current);
           return;
         }
         setConnectionError("暂时无法连接。任务可能仍在运行，正在尝试重新连接。");
@@ -59,7 +61,7 @@ export function useTasks(onFinished) {
       failures = 0;
       setConnectionError(null);
       setJob(next);
-      if (terminalStatuses.has(next.status)) onFinish.current(next);
+      if (terminalStatuses.has(next.status)) onFinish.current(next, external.current);
       else schedule(600);
     }
     schedule(80);
