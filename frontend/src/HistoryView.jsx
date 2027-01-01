@@ -187,6 +187,10 @@ function Details({ row, backups, openBackup, onReveal }) {
       context.continuedBranches > 0 && `${context.continuedBranches} 个已接续至后续分支`,
     ].filter(Boolean).join(" · ")],
     ["旧分支", Number.isInteger(context?.priorCount) && `${context.priorCount - context.priorUnavailable} / ${context.priorCount} 份可用`],
+    ["项目目录", Number.isInteger(context?.missingProjectDirs) && [
+      context.missingProjectDirs > 0 ? `${context.missingProjectDirs} 个在用目录不可用` : "未发现缺失的在用目录",
+      context.missingArchivedDirs > 0 && `${context.missingArchivedDirs} 个归档目录不可用`,
+    ].filter(Boolean).join(" · ")],
     ["记忆与指令", Number.isInteger(context?.sourceMemory) && `${context.verifiedMemory} / ${context.sourceMemory} 份内容未变`],
     ["关联数据", context && [
       Number.isInteger(context.projectCount) && context.projectCount + " 个项目",

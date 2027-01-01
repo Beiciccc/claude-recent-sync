@@ -16,7 +16,7 @@
 .handoff-action svg { color: var(--accent-ink); }
 .handoff-action:hover, .handoff-dialog .text-action:hover { background: var(--hover); }
 .handoff-action { white-space: nowrap; }
-.handoff-dialog.form-dialog { width: min(560px,100%); font-size: 13px; }
+.handoff-dialog.form-dialog { width: min(590px,100%); font-size: 13px; }
 .handoff-dialog .text-action { margin-right: auto; color: var(--accent-ink); }
 .handoff-origin { margin: 14px 0; }
 .handoff-source-line { justify-content: space-between; flex-wrap: wrap; }
@@ -26,7 +26,7 @@
 }
 .handoff-origin strong { display: block; margin-block: 3px 1px; overflow-wrap: anywhere; font-size: 15px; }
 .handoff-source-line .enabled, .handoff-dest.is-ready .handoff-dest-head { color: var(--success); }
-.handoff-totals { margin: 14px 0 10px; padding-block: 13px; display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); background: var(--bg-100); border-radius: 10px; }
+.handoff-totals { margin: 14px 0 10px; padding-block: 13px; display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); background: var(--bg-100); border-radius: 10px; }
 .handoff-totals div { text-align: center; display: flex; flex-direction: column-reverse; justify-content: flex-end; }
 .handoff-totals div + div { border-left: 1px solid var(--border-200); }
 .handoff-totals dt { color: var(--text-300); font-size: 12px; }
@@ -42,12 +42,17 @@
 .handoff-dest p { margin: 4px 0 0 23px; color: var(--text-300); font-size: 12.5px; overflow-wrap: anywhere; }
 .handoff-note, .handoff-dialog .handoff-alert { color: var(--warning); }
 .handoff-note { background: var(--warning-soft); padding: 9px 12px; border-radius: 9px; font-size: 12.5px; }
-.handoff-explainer { align-items: flex-start; margin: 14px 0 18px; }
+.handoff-next, .handoff-detail { color: var(--text-300); margin: 12px 0; font-size: 12.5px; line-height: 1.6; }
+.handoff-next strong { color: var(--text-100); font-weight: 600; }
+.handoff-dialog .handoff-memory { margin: 8px 0; }
+.handoff-explainer { align-items: flex-start; margin: 8px 0 16px; }
 .handoff-explainer svg { margin-top: 2px; flex: none; }
 .settings-error.automatic-note { background: var(--warning-soft); color: var(--warning); }
 @media (max-width: 500px) {
   .handoff-dest-head { display: grid; grid-template-columns: 16px minmax(0,1fr); row-gap: 2px; }
   .handoff-dest-head > span { grid-column: 2; }
+  .handoff-totals { grid-template-columns: repeat(2,minmax(0,1fr)); row-gap: 12px; }
+  .handoff-totals div:nth-child(odd) { border-left: none; }
   .handoff-totals dd { font-size: 16px; }
   .handoff-dest { padding: 10px; }
   .handoff-dialog .dialog-actions > button { padding-inline: 9px; }

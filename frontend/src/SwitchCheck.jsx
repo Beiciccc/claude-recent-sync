@@ -17,7 +17,7 @@ function Destination({ row, total, accounts }) {
     <div className="handoff-dest-head">
       {ready ? <CheckCircle2 size={16} /> : <AlertCircle size={16} />}
       <strong>{nameOf(row, accounts)}</strong>
-      <span>{blocked ? "需手动核对" : `${row.covered} / ${total} 可接续`}</span>
+      <span>{blocked ? "需手动核对" : `${row.covered} / ${total} 可关联`}</span>
     </div>
     {blocked ? <p>{row.reason}</p> : <>
       <p title={row.profileId}>{shortId(row.profileId)} · 新增 {row.add} · 更新 {row.update}
@@ -25,13 +25,15 @@ function Destination({ row, total, accounts }) {
       </p>
       {row.continued > 0 && <p>其中 {row.continued} 个会话将从目标已有的后续分支继续。</p>}
       {row.retainedMissing > 0 && <p className="handoff-alert">目标原有 {row.retainedMissing} 个失联入口，合并时会原样保留。</p>}
-      {row.manualReview > 0 && <p className="handoff-alert">{row.manualReview} 个入口存在分支冲突或正在使用，需手动核对。</p>}
+      {row.missingPrior > 0 && <p className="handoff-alert">合并后仍有 {row.missingPrior} 份旧分支记录不可用。</p>}
+      {row.retainedMissingDirs > 0 && <p>目标独有的会话中另有 {row.retainedMissingDirs} 个在用项目目录不可用。</p>}
+      {row.manualReview > 0 && <p className="handoff-alert">{row.manualReview} 个入口的项目路径、历史分支或运行状态需要手动核对。</p>}
     </>}
   </li>;
 }
 
 function Report({ result, accounts }) {
-  const { available, sourceCount, unlinked, activeMissing, missingPrior, missingProjectDirs, missingArchivedDirs } = result;
+  const { available, sourceCount, unlinked, activeCount, activeMissing, missingPrior, missingProjectDirs, missingArchivedDirs } = result;
   return <>
     <div className="handoff-origin">
       <div className="handoff-source-line">
@@ -42,13 +44,15 @@ function Report({ result, accounts }) {
       <span title={result.profileId}>工作区 {shortId(result.profileId)}</span>
     </div>
     <dl className="handoff-totals">
-      <div><dt>主转录可用</dt><dd>{available} / {sourceCount}</dd></div>
-      <div><dt>旧分支可用</dt><dd>{result.priorCount - missingPrior} / {result.priorCount}</dd></div>
+      <div><dt>未归档转录</dt><dd>{activeCount ? `${activeCount - activeMissing} / ${activeCount}` : "无"}</dd></div>
+      <div><dt>全部主转录</dt><dd>{available} / {sourceCount}</dd></div>
+      <div><dt>旧分支</dt><dd>{result.priorCount ? `${result.priorCount - missingPrior} / ${result.priorCount}` : "无"}</dd></div>
       <div><dt>项目记忆文件</dt><dd>{result.memoryFiles}</dd></div>
     </dl>
-    <p className="handoff-memory">关联 {result.projectCount} 个项目，{result.globalGuide ? "已找到全局 CLAUDE.md" : "未发现全局 CLAUDE.md"}。本机账号共享项目记忆。</p>
+    <p className="handoff-memory">关联 {result.projectCount} 个项目，记忆在本机共享。{result.globalGuide ? "已找到全局 CLAUDE.md" : "未发现全局 CLAUDE.md"}。</p>
     {!result.enabled && <p className="handoff-note">以下为模拟结果。需先在设置中开启换号自动同步。</p>}
-    {unlinked > 0 && <p className="handoff-note">来源有 {unlinked} 个入口找不到转录，其中 {unlinked - activeMissing} 个已归档。换号时将跳过这些入口。</p>}
+    {unlinked > 0 && <p className="handoff-note">来源有 {unlinked} 个入口缺少可用记录，其中 {unlinked - activeMissing} 个已归档。合并时将跳过这些入口。</p>}
+    {result.onlyApiErrors > 0 && <p className="handoff-detail">有 {result.onlyApiErrors} 份转录的助手回复均为 API 报错。原记录会保留。</p>}
     {missingPrior > 0 && <p className="handoff-note">有 {missingPrior} 份旧分支记录无法读取，请先核对本机文件。</p>}
     {(missingProjectDirs > 0 || missingArchivedDirs > 0) && <p className="handoff-note">
       {missingProjectDirs > 0 && `${missingProjectDirs} 个在用项目目录当前不可用。`}
@@ -60,10 +64,11 @@ function Report({ result, accounts }) {
       <ul className="handoff-list">{result.destinations.map((row) =>
         <Destination key={row.accountKey} total={sourceCount} accounts={accounts} row={row} />)}</ul> :
       <p className="handoff-empty">本机还没有其他普通模式账号。首次登录新账号后请打开一次 Code。</p>}
+    <p className="handoff-next"><strong>换号后在 Code 中打开原会话。</strong> 同项目新建的会话可用共享记忆，不会自动带入原对话。</p>
     <p className="handoff-explainer">
       <ShieldCheck size={15} />
       <span>自检只读本机文件。{result.sampled > 0 && `其中 ${result.sampled} 份大转录只检查了首尾记录。`}
-        预计可接续包括保留目标较新分支的入口。云端聊天、正在执行的任务和未保存的消息不在范围内。</span>
+        关联数量包含目标已有的较新分支。云端聊天、运行中的任务和未保存的消息不在范围内。</span>
     </p>
   </>;
 }

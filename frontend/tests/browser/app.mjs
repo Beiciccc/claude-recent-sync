@@ -79,7 +79,28 @@ async function accountFlow({ page, base, btn, label, dialog, audit, scratch }) {
   await btn("换号自检").click();
   await dialog.getByText("需手动核对", { exact: true }).waitFor();
   await dialog.getByText("me@example.com", { exact: true }).waitFor();
+  const totals = dialog.locator(".handoff-totals dd");
+  assert.deepEqual(await totals.allTextContents(), ["9 / 9", "9 / 9", "无", "3"]);
+  await dialog.getByText(/换号后在 Code 中打开原会话/).waitFor();
   await audit("read-only account switch check with ambiguous target");
+  await page.route("**/api/switch-check", async route => {
+    const response = await route.fetch();
+    const sample = await response.json();
+    sample.onlyApiErrors = 1;
+    sample.missingProjectDirs = 1;
+    sample.destinations = [{
+      accountKey: "Claude/lin", profileId: "studio", status: "warning",
+      covered: 8, add: 2, update: 1, retainedMissingDirs: 2, missingPrior: 1, manualReview: 1,
+    }];
+    await route.fulfill({ response, json: sample });
+  }, { times: 1 });
+  await btn("重新检查").click();
+  await dialog.getByText(/助手回复均为 API 报错/).waitFor();
+  await dialog.getByText("8 / 9 可关联").waitFor();
+  await dialog.getByText(/另有 2 个在用项目目录不可用/).waitFor();
+  await dialog.getByText(/1 份旧分支记录不可用/).waitFor();
+  await dialog.getByText(/运行状态需要手动核对/).waitFor();
+  await audit("switch check separates prior links and unavailable project paths");
   await btn("重新检查").click();
   await dialog.getByText("需手动核对", { exact: true }).waitFor();
   await btn("完成").click();
