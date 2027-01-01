@@ -192,7 +192,7 @@ class AccountTransfers:
         if mode not in ("mirror", "merge"):
             raise SyncError("请选择合并或镜像模式。")
         rows = self.accounts()
-        source_default, target_default = default_selections(self.catalog)
+        source_default, target_default = default_selections(self.catalog, rows=rows)
         source_key = source_key or source_default
         target_key = target_key or target_default
         empty = {"sessions": [], "changed": False, "counts": dict.fromkeys(
@@ -203,13 +203,13 @@ class AccountTransfers:
                 if source_key.startswith("package:"):
                     source_summary = self.package_summary(source_key, source_profile, rows)
                 else:
-                    source_layout, source = self.catalog.resolve(source_key, source_profile)
+                    source_layout, source = self.catalog.resolve(source_key, source_profile, rows=rows)
                     source_summary = profile_summary(source_layout, source)
                     source_summary.update(self.identity(source_key, rows))
                     scope = account_context(source_layout, source)
                     scope.pop("projectRoots", None)
             if target_key:
-                target_layout, target = self.catalog.resolve(target_key, target_profile)
+                target_layout, target = self.catalog.resolve(target_key, target_profile, rows=rows)
                 target_summary = profile_summary(target_layout, target)
                 target_summary.update(self.identity(target_key, rows))
             message = "请选择目标账号。" if source_key else "请选择来源账号。"
@@ -218,7 +218,7 @@ class AccountTransfers:
             return {"accounts": rows, "source": source_summary, "target": target_summary, "plan": empty,
                     "planId": None, "context": scope, "blockers": [message], "generatedAt": iso_now(),
                     "includeGlobal": include_global, "mode": mode}
-        target_layout, target = self.catalog.resolve(target_key, target_profile)
+        target_layout, target = self.catalog.resolve(target_key, target_profile, rows=rows)
         before = index_hashes(target.session_dir)
         is_package = source_key.startswith("package:")
         paths = []
@@ -232,7 +232,7 @@ class AccountTransfers:
             memory = self.memory_plan(target_layout, target, package=(root, data), mapping=mapping,
                                       paths=paths, include_global=include_global)
         else:
-            source_layout, source = self.catalog.resolve(source_key, source_profile)
+            source_layout, source = self.catalog.resolve(source_key, source_profile, rows=rows)
             incoming = index_hashes(source.session_dir)
             source_summary = profile_summary(source_layout, source)
             scope = account_context(source_layout, source)

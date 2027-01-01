@@ -13,7 +13,7 @@ import time
 from datetime import datetime, timezone
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Callable, Iterable
+from typing import Any, BinaryIO, Callable, Iterable
 
 from . import __version__
 
@@ -85,7 +85,7 @@ def safe_load_json(path: Path) -> Any | None:
             return json.load(fh)
     except FileNotFoundError:
         return None
-    except json.JSONDecodeError:
+    except (ValueError, RecursionError):
         return None
 
 
@@ -99,6 +99,7 @@ def file_sha256(path: Path) -> str:
 
 # A transcript can span gigabytes. Bound the decoder's input by record, not file.
 MAX_TRANSCRIPT_LINE_BYTES = 32 * 1024 * 1024
+QUICK_SCAN_BYTES = 1024 * 1024
 
 
 @dataclasses.dataclass(frozen=True)
@@ -106,9 +107,10 @@ class TranscriptCheck:
     sha256: str | None
     reason: str | None = None
     line: int | None = None
+    sampled: bool = False
 
 
-def _file_stamp(info: os.stat_result) -> tuple[int, ...]:
+def file_stamp(info: os.stat_result) -> tuple[int, ...]:
     # ctime catches same-size in-place edits with restored mtime; inode catches replacements.
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
@@ -129,51 +131,90 @@ def _record_error(raw: bytes) -> str | None:
     return None if isinstance(record, dict) and record else "invalid_record"
 
 
-@lru_cache(maxsize=8192)
-def _check_transcript(path: Path, stamp: tuple[int, ...]) -> TranscriptCheck:
-    # Store only the digest and first error location, never message bodies or decoder errors.
+def _check_records(stream: BinaryIO, *, sample: bool) -> TranscriptCheck:
     digest = hashlib.sha256()
-    reason = None
-    line = None
     seen_record = False
+    for number, raw in enumerate(iter(lambda: stream.readline(MAX_TRANSCRIPT_LINE_BYTES + 1), b""), 1):
+        if not sample:
+            digest.update(raw)
+        if len(raw) > MAX_TRANSCRIPT_LINE_BYTES:
+            reason = "record_too_large"
+        else:
+            if number == 1:
+                raw = raw.removeprefix(b"\xef\xbb\xbf")
+            if not raw or raw.isspace():
+                continue
+            seen_record = True
+            reason = _record_error(raw)
+        if sample:
+            if reason:
+                return TranscriptCheck(None, reason, number, sampled=True)
+            return _check_last_record(stream)
+        if reason:
+            # Include the entire file in the digest even if a later record is broken.
+            for block in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(block)
+            return TranscriptCheck(digest.hexdigest(), reason, number)
+    return TranscriptCheck(None if sample else digest.hexdigest(), None if seen_record else "empty", sampled=sample)
 
+
+def _check_last_record(stream: BinaryIO) -> TranscriptCheck:
+    # Scan backwards in blocks, skipping trailing blank lines. Avoid counting every
+    # line just to report the last record's number in a multi-gigabyte transcript.
+    first_end = stream.tell()
+    cursor = stream.seek(0, os.SEEK_END)
+    last_content = None
+    while cursor > first_end:
+        start = max(first_end, cursor - 64 * 1024)
+        stream.seek(start)
+        block = stream.read(cursor - start)
+        cursor = start
+        if last_content is None:
+            block = block.rstrip()
+            if not block:
+                continue
+            last_content = start + len(block)
+        newline = block.rfind(b"\n")
+        if newline >= 0 or start == first_end:
+            stream.seek(start + newline + 1)
+            raw = stream.readline(MAX_TRANSCRIPT_LINE_BYTES + 1)
+            reason = "record_too_large" if len(raw) > MAX_TRANSCRIPT_LINE_BYTES else _record_error(raw)
+            return TranscriptCheck(None, reason, sampled=True)
+        if last_content - start > MAX_TRANSCRIPT_LINE_BYTES:
+            return TranscriptCheck(None, "record_too_large", sampled=True)
+    return TranscriptCheck(None, sampled=True)
+
+
+@lru_cache(maxsize=8192)
+def _transcript_cache(path: Path, stamp: tuple[int, ...]) -> dict[str, TranscriptCheck]:
+    # Bounded per-version cache. Store only checks, never messages or decoder errors.
+    return {}
+
+
+def inspect_transcript(path: Path, *, deep: bool = True) -> TranscriptCheck:
+    """Check UTF-8 JSON objects. Quick checks sample large files unless already fully checked."""
     def opener(name: str, flags: int) -> int:
         return os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
 
-    with open(path, "rb", opener=opener) as stream:
-        if _file_stamp(os.fstat(stream.fileno())) != stamp:
-            return TranscriptCheck(None, "changed")
-        for number, raw in enumerate(iter(lambda: stream.readline(MAX_TRANSCRIPT_LINE_BYTES + 1), b""), 1):
-            digest.update(raw)
-            if len(raw) > MAX_TRANSCRIPT_LINE_BYTES:
-                reason = "record_too_large"
-            else:
-                if number == 1:
-                    raw = raw.removeprefix(b"\xef\xbb\xbf")
-                if not raw or raw.isspace():
-                    continue
-                seen_record = True
-                reason = _record_error(raw)
-            if reason:
-                line = number
-                # Include the entire file in the preview even if a target record is broken.
-                for block in iter(lambda: stream.read(1024 * 1024), b""):
-                    digest.update(block)
-                break
-        if _file_stamp(os.fstat(stream.fileno())) != stamp or _file_stamp(path.lstat()) != stamp:
-            return TranscriptCheck(None, "changed")
-    if not reason and not seen_record:
-        reason = "empty"
-    return TranscriptCheck(digest.hexdigest(), reason, line)
-
-
-def inspect_transcript(path: Path) -> TranscriptCheck:
-    """Validate UTF-8 JSON objects, allowing old record schemas and blank lines."""
     try:
         info = path.lstat()
         if not stat.S_ISREG(info.st_mode):
             return TranscriptCheck(None, "unreadable")
-        return _check_transcript(path, _file_stamp(info))
+        stamp = file_stamp(info)
+        sample = not deep and info.st_size > QUICK_SCAN_BYTES
+        cache = _transcript_cache(path, stamp)
+        mode = "sample" if sample else "full"
+        cached = cache.get("full") or cache.get(mode)
+        if cached:
+            return cached
+        with open(path, "rb", opener=opener) as stream:
+            if file_stamp(os.fstat(stream.fileno())) != stamp:
+                return TranscriptCheck(None, "changed")
+            result = _check_records(stream, sample=sample)
+            if file_stamp(os.fstat(stream.fileno())) != stamp or file_stamp(path.lstat()) != stamp:
+                return TranscriptCheck(None, "changed")
+        cache[mode] = result
+        return result
     except OSError:
         return TranscriptCheck(None, "unreadable")
 
@@ -204,6 +245,12 @@ def count_local_json(directory: Path) -> int:
     return len(local_json_files(directory))
 
 
+def valid_component(value: Any) -> bool:
+    """Account, profile and branch IDs must be single, visible path components."""
+    return (isinstance(value, str) and value == value.strip() and bool(value) and value.isprintable()
+            and not value.startswith(".") and "/" not in value and "\\" not in value)
+
+
 class ClaudeLayout:
     def __init__(self, claude_dir: Path, projects_dir: Path | None = None) -> None:
         self.claude_dir = claude_dir
@@ -216,17 +263,18 @@ class ClaudeLayout:
         data = safe_load_json(self.claude_dir / "cowork-enabled-cli-ops.json")
         if isinstance(data, dict):
             value = data.get("ownerAccountId")
-            if isinstance(value, str) and value:
+            if valid_component(value):
                 return value
         return None
 
     def account_ids(self) -> list[str]:
         ids: set[str] = set()
         for root in (self.code_sessions_dir, self.local_agent_dir):
-            if not root.exists():
+            if root.is_symlink() or not root.is_dir():
                 continue
             for child in root.iterdir():
-                if child.is_dir() and not child.name.startswith(".") and child.name not in NON_ACCOUNT_DIRS:
+                if (not child.is_symlink() and child.is_dir() and valid_component(child.name)
+                        and child.name not in NON_ACCOUNT_DIRS):
                     ids.add(child.name)
         active = self.active_account_id()
         if active:
@@ -235,23 +283,34 @@ class ClaudeLayout:
 
     def profile_ids_for_account(self, account_id: str) -> list[str]:
         ids: set[str] = set()
+        if not valid_component(account_id):
+            raise SyncError("Invalid account ID.")
+        code_account = self.code_sessions_dir / account_id
+        if self.code_sessions_dir.is_symlink() or code_account.is_symlink():
+            return []
         for root in (self.code_sessions_dir, self.local_agent_dir):
             acct_dir = root / account_id
-            if not acct_dir.exists():
+            if root.is_symlink() or acct_dir.is_symlink() or not acct_dir.is_dir():
                 continue
             for child in acct_dir.iterdir():
-                if child.is_dir() and not child.name.startswith("."):
+                if not child.is_symlink() and child.is_dir() and valid_component(child.name):
                     ids.add(child.name)
-        return sorted(ids)
+        return sorted(key for key in ids if not (code_account / key).is_symlink())
 
     def profile_ref(self, account_id: str, profile_id: str) -> ProfileRef:
+        if not valid_component(account_id) or not valid_component(profile_id):
+            raise SyncError("Invalid account or profile ID.")
         session_dir = self.code_sessions_dir / account_id / profile_id
         agent_dir = self.local_agent_dir / account_id / profile_id
+        if any(path.is_symlink() for path in (self.code_sessions_dir, session_dir.parent, session_dir)):
+            raise SyncError("Invalid account directory.")
+        if any(path.is_symlink() for path in (self.local_agent_dir, agent_dir.parent, agent_dir)):
+            agent_dir = None
         return ProfileRef(
             account_id=account_id,
             profile_id=profile_id,
             session_dir=session_dir,
-            local_agent_dir=agent_dir if agent_dir.exists() else None,
+            local_agent_dir=agent_dir if agent_dir and agent_dir.is_dir() else None,
         )
 
     def summarize_profiles(self) -> list[ProfileSummary]:
@@ -343,31 +402,67 @@ class ClaudeLayout:
                 profile_id = profile_value
             return self.profile_ref(account_id, profile_id)
 
-        candidates = [self.profile_ref(account_id, profile_id) for profile_id in self.profile_ids_for_account(account_id)]
-        if not candidates:
+        times = {
+            profile: newest_mtime(local_json_files(self.profile_ref(account_id, profile).session_dir))
+            for profile in self.profile_ids_for_account(account_id)
+        }
+        return self.profile_ref(account_id, self.default_profile_id(account_id, times))
+
+    def default_profile_id(self, account_id: str, session_times: dict[str, float | None]) -> str:
+        """Prefer profiles with sessions, then use the most recent local activity."""
+        if not session_times:
             raise SyncError(f"No profile directories found for account {account_id}.")
+        candidates = [key for key, timestamp in session_times.items() if timestamp is not None] or list(session_times)
+        if len(candidates) == 1:
+            return candidates[0]
 
-        # Pick the profile that Claude Desktop is most likely using for Code Recents.
-        # Session files are the strongest signal. For a newly logged-in account with
-        # no Code Recents yet, local-agent rpm activity is the next best signal.
-        def score(ref: ProfileRef) -> tuple[int, float, str]:
-            files = local_json_files(ref.session_dir)
-            session_mtime = newest_mtime(files) or 0.0
-            agent_mtime = 0.0
-            if ref.local_agent_dir:
-                agent_mtime = newest_mtime(path for path in ref.local_agent_dir.rglob("*") if path.is_file()) or 0.0
-            has_sessions = 1 if files else 0
-            return (has_sessions, max(session_mtime, agent_mtime), ref.profile_id)
+        def score(profile_id: str) -> tuple[float, str]:
+            directory = self.profile_ref(account_id, profile_id).local_agent_dir
+            agent_mtime = newest_mtime(p for p in directory.rglob("*") if p.is_file()) if directory else None
+            return max(session_times[profile_id] or 0, agent_mtime or 0), profile_id
 
-        return sorted(candidates, key=score, reverse=True)[0]
+        return max(candidates, key=score)
 
-    def build_transcript_index(self) -> dict[str, Path]:
-        index: dict[str, Path] = {}
-        if not self.projects_dir.exists():
-            return index
-        for path in self.projects_dir.rglob("*.jsonl"):
-            index[path.stem] = path
-        return index
+    def build_transcript_index(self, *, requested: set[str] | None = None) -> dict[str, Path]:
+        """Find primary sessions before nested branches, without following links.
+
+        Previews normally find every requested ID in project roots. Only scan
+        subdirectories for legacy records or when exporting all related branches.
+        """
+        if self.projects_dir.is_symlink() or (requested is not None and not requested):
+            return {}
+        try:
+            with os.scandir(self.projects_dir) as entries:
+                projects = [entry.path for entry in entries if entry.is_dir(follow_symlinks=False)]
+        except (FileNotFoundError, NotADirectoryError):
+            return {}
+
+        candidates: dict[str, Path | None] = {}
+        primary_ids: set[str] = set()
+        folders = projects
+        while folders:
+            children = []
+            for folder in folders:
+                try:
+                    with os.scandir(folder) as entries:
+                        for entry in entries:
+                            if entry.is_dir(follow_symlinks=False):
+                                if entry.name not in {"memory", "tool-results", "__pycache__"}:
+                                    children.append(entry.path)
+                            elif entry.name.endswith(".jsonl") and entry.is_file(follow_symlinks=False):
+                                identifier = entry.name[:-6]
+                                if identifier in primary_ids or (requested is not None and identifier not in requested):
+                                    continue
+                                # Equal-priority duplicates cannot be resolved safely by directory order.
+                                candidates[identifier] = None if identifier in candidates else Path(entry.path)
+                except (FileNotFoundError, NotADirectoryError):
+                    continue
+            if folders is projects:
+                primary_ids = set(candidates)
+                if requested is not None and requested <= primary_ids:
+                    break
+            folders = children
+        return {identifier: path for identifier, path in candidates.items() if path is not None}
 
 
 def looks_like_uuid(value: str) -> bool:
@@ -413,8 +508,7 @@ def compute_plan(source: ProfileRef, target: ProfileRef, delete: bool = True) ->
 
 
 def check_component(value: str) -> None:
-    if (not isinstance(value, str) or not value or value.startswith(".")
-            or any(char in value for char in ("/", "\\", "\0"))):
+    if not valid_component(value):
         raise SyncError("账号、组织或备份标识无效。")
 
 
@@ -630,35 +724,100 @@ def plan_to_dict(plan: MirrorPlan) -> dict[str, Any]:
 
 
 def read_session_index(path: Path) -> dict[str, Any]:
-    data = safe_load_json(path)
-    if not isinstance(data, dict):
+    try:
+        if not stat.S_ISREG(path.lstat().st_mode):
+            return {}
+        data = _JSON_DECODER.decode(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError, RecursionError):
         return {}
-    return data
+    return data if isinstance(data, dict) else {}
 
 
-def doctor_profile(layout: ClaudeLayout, profile: ProfileRef) -> dict[str, Any]:
-    transcript_index = layout.build_transcript_index()
-    missing: list[dict[str, str]] = []
-    invalid: list[str] = []
-    for path in local_json_files(profile.session_dir):
+@dataclasses.dataclass
+class SessionLink:
+    index: Path
+    identifier: str | None
+    project_paths: tuple[str, ...]
+    transcript: Path | None = None
+
+
+def profile_links(layout: ClaudeLayout, profile: ProfileRef) -> list[SessionLink]:
+    links = []
+    requested = set()
+    for path in sorted(profile.session_dir.glob(SESSION_GLOB)):
         data = read_session_index(path)
-        if not data:
-            invalid.append(path.name)
-            continue
-        cli_session_id = data.get("cliSessionId")
-        if not isinstance(cli_session_id, str) or not cli_session_id:
-            invalid.append(path.name)
-            continue
-        if cli_session_id not in transcript_index:
-            missing.append({"index": path.name, "cliSessionId": cli_session_id})
-    return {
+        identifier = data.get("cliSessionId")
+        if not valid_component(identifier):
+            identifier = None
+        else:
+            requested.add(identifier)
+        project_paths = tuple(value for value in (data.get("cwd"), data.get("originCwd"))
+                              if isinstance(value, str) and value)
+        links.append(SessionLink(path, identifier, project_paths))
+    index = layout.build_transcript_index(requested=requested)
+    for link in links:
+        if link.identifier:
+            link.transcript = index.get(link.identifier)
+    return links
+
+
+def _profile_versions(links: list[SessionLink]) -> dict[Path, tuple[int, ...]]:
+    try:
+        return {path: file_stamp(path.lstat()) for link in links
+                for path in (link.index, link.transcript) if path is not None}
+    except OSError as exc:
+        raise SyncError("检查期间会话文件不可用，请刷新后重试。") from exc
+
+
+def inspect_profile(
+    layout: ClaudeLayout, profile: ProfileRef, *, deep: bool = False,
+    progress: Callable[[int, int], None] | None = None,
+) -> tuple[dict[str, Any], list[SessionLink]]:
+    links = profile_links(layout, profile)
+    before = _profile_versions(links) if deep else None
+    missing = []
+    invalid = []
+    damaged = []
+    sampled = set()
+    if progress:
+        progress(0, len(links))
+    for number, link in enumerate(links, 1):
+        if not link.identifier:
+            invalid.append(link.index.name)
+        elif not link.transcript:
+            missing.append({"index": link.index.name, "cliSessionId": link.identifier})
+        else:
+            result = inspect_transcript(link.transcript, deep=deep)
+            if result.sampled:
+                sampled.add(link.identifier)
+            if result.reason:
+                damaged.append({"index": link.index.name, "cliSessionId": link.identifier,
+                                "reason": result.reason, "line": result.line})
+        if progress:
+            progress(number, len(links))
+    # A deep run may take minutes. Re-check files validated early and detect
+    # additions, removals and retargeted indexes before reporting success.
+    if deep and before != _profile_versions(profile_links(layout, profile)):
+        raise SyncError("完整检查期间会话数据已改变，请等待会话稳定后重试。")
+    health = {
         "profile": profile.label,
         "sessionDir": str(profile.session_dir),
-        "indexCount": count_local_json(profile.session_dir),
+        "indexCount": len(links),
         "invalidIndexes": invalid,
         "missingTranscripts": missing,
-        "ok": not invalid and not missing,
+        "invalidTranscripts": damaged,
+        "sampledTranscripts": len(sampled),
+        "ok": not invalid and not missing and not damaged,
     }
+    return health, links
+
+
+def doctor_profile(
+    layout: ClaudeLayout, profile: ProfileRef, *, deep: bool = False,
+    progress: Callable[[int, int], None] | None = None,
+) -> dict[str, Any]:
+    health, _ = inspect_profile(layout, profile, deep=deep, progress=progress)
+    return health
 
 
 def format_mtime(value: float | None) -> str:
@@ -776,7 +935,7 @@ def command_mirror(args: argparse.Namespace) -> int:
 def command_doctor(args: argparse.Namespace) -> int:
     layout = ClaudeLayout(args.claude_dir, args.projects_dir)
     profile = layout.resolve_profile(args.account, args.profile)
-    result = doctor_profile(layout, profile)
+    result = doctor_profile(layout, profile, deep=True)
     if args.json:
         print_json(result)
     else:
@@ -785,6 +944,7 @@ def command_doctor(args: argparse.Namespace) -> int:
         print(f"index_count={result['indexCount']}")
         print(f"invalid_indexes={len(result['invalidIndexes'])}")
         print(f"missing_transcripts={len(result['missingTranscripts'])}")
+        print(f"invalid_transcripts={len(result['invalidTranscripts'])}")
         print(f"ok={str(result['ok']).lower()}")
         if result["invalidIndexes"]:
             print("\ninvalid:")
@@ -794,6 +954,11 @@ def command_doctor(args: argparse.Namespace) -> int:
             print("\nmissing transcripts:")
             for item in result["missingTranscripts"]:
                 print(f"  {item['index']} -> {item['cliSessionId']}")
+        if result["invalidTranscripts"]:
+            print("\ninvalid transcripts:")
+            for item in result["invalidTranscripts"]:
+                line = f":{item['line']}" if item["line"] else ""
+                print(f"  {item['index']} -> {item['cliSessionId']}{line} ({item['reason']})")
     return 0 if result["ok"] else 1
 
 
@@ -898,7 +1063,7 @@ def build_parser() -> argparse.ArgumentParser:
     mirror_parser.add_argument("--json", action="store_true")
     mirror_parser.set_defaults(func=command_mirror)
 
-    doctor_parser = subparsers.add_parser("doctor", help="Validate that session indexes point to local transcript jsonl files.")
+    doctor_parser = subparsers.add_parser("doctor", help="Check session indexes and validate every record in linked transcripts.")
     add_common_path_args(doctor_parser)
     doctor_parser.add_argument("account", nargs="?", default="current", help="Account id or alias to inspect.")
     doctor_parser.add_argument("--profile", help="Profile/org id or unique prefix.")
