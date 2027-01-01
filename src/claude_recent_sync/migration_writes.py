@@ -18,6 +18,7 @@ from .bundles import GLOBAL_NAMES, valid_payload_path
 from .cli import (
     ClaudeLayout, ProfileRef, SyncError, check_profile_path, file_sha256, index_hashes, utc_stamp,
 )
+from .restore_preview import RestoreReview
 from .workflow import (
     backup_target, detailed_plan, iso_now, require_idle_branches, resolve_backup, stale_resume_ids,
     validate_backup_indexes,
@@ -288,21 +289,13 @@ def apply_import(*, layout: ClaudeLayout, source: ProfileRef, target: ProfileRef
                         verify=verify, copy=copy)
 
 
-def restore_import(backup: Path, layout: ClaudeLayout, create_safety_backup=True) -> dict:
-    """Restore the complete saved target, retaining a reversible snapshot of the current state."""
-    started = iso_now()
-    directory, data = resolve_backup(layout, backup.name)
-    if backup.is_symlink() or directory != backup.resolve() or data.get("kind") != "account-import":
-        raise SyncError("无效的上下文备份。")
+def restore_context(directory: Path, layout: ClaudeLayout, data: dict, *, guarded=False) -> list[dict]:
+    """Verify the saved context and compute exactly the changes for a restore."""
     home = layout.projects_dir.parent
     saved_home = data.get("claudeHome")
     if (not isinstance(saved_home, str) or not saved_home or "\0" in saved_home
             or Path(saved_home).resolve() != home.resolve()):
         raise SyncError("备份属于其他 Claude 目录。")
-    layout, target = backup_target(layout, data)
-    incoming = validate_backup_indexes(directory, data)
-    before = index_hashes(target.session_dir)
-    source = ProfileRef("backup", backup.name, directory / "target-before-sync", None)
     stage = directory / "context-before"
     rows = []
     for row in _context_rows(data.get("mutations"), restoring=True):
@@ -313,10 +306,28 @@ def restore_import(backup: Path, layout: ClaudeLayout, create_safety_backup=True
             raise SyncError("备份的上下文或记忆文件校验失败。")
         if current == saved:
             continue
-        if not create_safety_backup and current != row["sha256"]:
+        if guarded and current != row["sha256"]:
             raise SyncError("上下文已被其他程序修改，不能自动回滚。")
         rows.append({"relative": relative, "existed": current is not None,
                      "beforeSha256": current, "sha256": saved})
+    return rows
+
+
+def restore_import(backup: Path, layout: ClaudeLayout, create_safety_backup=True, *,
+                   review: RestoreReview | None = None) -> dict:
+    """Restore the complete saved target, retaining a reversible snapshot of the current state."""
+    started = iso_now()
+    directory, data = resolve_backup(layout, backup.name)
+    if backup.is_symlink() or directory != backup.resolve() or data.get("kind") != "account-import":
+        raise SyncError("无效的上下文备份。")
+    layout, target = backup_target(layout, data)
+    incoming = validate_backup_indexes(directory, data)
+    before = index_hashes(target.session_dir)
+    source = ProfileRef("backup", backup.name, directory / "target-before-sync", None)
+    stage = directory / "context-before"
+    rows = restore_context(directory, layout, data, guarded=not create_safety_backup)
+    if review is not None:
+        review.verify(directory, data, target, incoming, before, rows)
     if not create_safety_backup:
         # Legacy callers could request automatic rollback. Never guess which
         # indexes this import wrote if the snapshot predates post-write hashes.

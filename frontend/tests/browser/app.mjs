@@ -110,6 +110,8 @@ async function accountFlow({ page, base, btn, label, dialog, audit, scratch }) {
   await page.locator(".journal-expanded").waitFor();
   await btn(/本机备份/).click();
   await btn("恢复").first().click();
+  await dialog.getByText("恢复后 9 个会话", { exact: true }).waitFor();
+  assert.equal(await dialog.locator(".restore-details li").count(), 5);
   await audit("restore confirmation");
   await btn("确认恢复").click();
   await finish("备份已恢复");

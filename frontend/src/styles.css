@@ -1212,8 +1212,7 @@ code {
   gap: 2px;
 }
 
-.dialog-symbol,
-.confirm-icon {
+.dialog-symbol {
   width: 42px;
   height: 42px;
   display: grid;
@@ -1520,34 +1519,6 @@ code {
   margin: -6px 0 16px;
   color: var(--danger);
   font-size: 12.5px;
-}
-
-.confirm-dialog {
-  width: min(400px, 100%);
-  padding: 26px 24px 22px;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  text-align: center;
-}
-
-.confirm-dialog h2 {
-  margin: 16px 0 8px;
-}
-
-.confirm-dialog p {
-  margin: 2px 0;
-  overflow-wrap: anywhere;
-  color: var(--text-300);
-  font-size: 13px;
-}
-
-.confirm-actions {
-  width: 100%;
-  margin-top: 22px;
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 10px;
 }
 
 .toast {

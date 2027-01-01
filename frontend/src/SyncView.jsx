@@ -219,7 +219,7 @@ const reasons = {
 };
 export function HealthIssues({ health }) {
   if (!health || health.ok) return null;
-  return <ul className="health-issues">
+  return <ul className="health-issues" tabIndex={0}>
     {(health.invalidIndexes || []).map((name) => <li key={name}><code>{name}</code> 索引无效</li>)}
     {(health.missingTranscripts || []).map((item) => <li key={item.index}><code>{item.index}</code> 无法定位唯一转录</li>)}
     {(health.invalidTranscripts || []).map((item) => <li key={item.index}><code>{item.index}</code> {reasons[item.reason] || "转录异常"}{item.line ? ` · 第 ${item.line} 行` : ""}</li>)}

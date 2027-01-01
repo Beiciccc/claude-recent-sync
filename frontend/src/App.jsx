@@ -7,7 +7,8 @@ import { apiRequest, countChanges, emptySelection, previewUrl, selectionForJob, 
 import { accountName, formatDate, formatRelative } from "./format.js";
 import ScopeDialog from "./ScopeDialog";
 import HistoryView from "./HistoryView";
-import { EmailDialog, PackageDialog, RestoreDialog, SettingsView } from "./Preferences";
+import { EmailDialog, PackageDialog, SettingsView } from "./Preferences";
+import RestoreDialog from "./RestoreDialog";
 import Storage, { RemoveDialog } from "./Storage";
 import SyncView, { HealthDialog, SyncReview } from "./SyncView";
 import { eventTitle, TaskDialog, useTasks } from "./Tasks";
@@ -485,8 +486,8 @@ export default function App() {
     {dialog?.type === "review" && <SyncReview snapshot={dialog.snapshot} onClose={closeDialog} onConfirm={startSync} pending={pending} />}
     {dialog?.type === "health" && <HealthDialog account={dialog.account} pending={pending} onClose={closeDialog} onCheck={() =>
       submit("/api/check", { accountKey: dialog.account.accountKey, profileId: dialog.account.profileId }, "check")} />}
-    {dialog?.type === "restore" && <RestoreDialog backup={dialog.backup} targetName={accountName(dialog.backup.target, state.accounts)}
-      onCancel={closeDialog} onConfirm={() => submit("/api/restore", { backupId: dialog.backup.id }, "restore")} pending={pending} />}
+    {dialog?.type === "restore" && <RestoreDialog backup={dialog.backup} token={state.csrfToken} accounts={state.accounts}
+      onCancel={closeDialog} onConfirm={(body) => submit("/api/restore", body, "restore", { reportHere: false })} pending={pending} />}
     {dialog?.type === "package" && <PackageDialog {...dialog} pending={pending} onClose={closeDialog} onSubmit={runPackage}
       progress={progress} cancelUpload={() => uploadRequest.current?.abort()} />}
     {dialog?.type === "email" && <EmailDialog account={dialog.account} token={state.csrfToken} onClose={closeDialog}

@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Optional
 
+from .restore_preview import RestoreReview
 from .cli import (
     ClaudeLayout,
     MirrorPlan,
@@ -780,6 +781,7 @@ def restore_backup_workflow(
     backup_id: str,
     *,
     progress: ProgressCallback | None = None,
+    review: RestoreReview | None = None,
 ) -> dict[str, Any]:
     def emit(step_id: str, label: str, state: str, detail: str | None = None) -> None:
         if progress:
@@ -794,6 +796,8 @@ def restore_backup_workflow(
     source = ProfileRef("backup", backup_id, backup_dir / "target-before-sync", None)
     incoming = validate_backup_indexes(backup_dir, manifest)
     before = index_hashes(target.session_dir)
+    if review is not None:
+        review.verify(backup_dir, manifest, target, incoming, before, [])
     if not doctor_profile(layout, source)["ok"]:
         raise SyncError("备份中的索引或关联对话记录无效。")
     emit("scan", "校验备份", "completed", f"发现 {len(incoming)} 个会话")

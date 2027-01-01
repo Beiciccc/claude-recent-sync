@@ -1,11 +1,11 @@
 import { useEffect, useRef, useState } from "react";
 import {
-  Activity, AlertCircle, ArchiveRestore, Check, Clock3, Copy, Download, Eye, EyeOff, Laptop,
+  Activity, AlertCircle, Check, Clock3, Copy, Download, Eye, EyeOff, Laptop,
   LoaderCircle, Lock, Mail, Monitor, Moon, Sun, Upload, X,
 } from "lucide-react";
 import { apiRequest } from "./api.js";
 import { formatBytes, formatDate, modeName } from "./format.js";
-import { Dialog, IconButton, Toggle, useDialogFocus } from "./ui";
+import { Dialog, IconButton, Toggle } from "./ui";
 
 const themeChoices = [
   ["light", "浅色", Sun],
@@ -125,30 +125,6 @@ export function EmailDialog({ account, token, onClose, onSaved }) {
       </div>
     </form>
   </Dialog>;
-}
-
-export function RestoreDialog({ backup, targetName, onCancel, onConfirm, pending }) {
-  const dialog = useRef(null);
-  useDialogFocus(dialog, () => { if (!pending) onCancel(); });
-  return (
-    <div className="modal-backdrop">
-      <section className="dialog confirm-dialog" role="dialog" aria-modal="true" aria-label="确认恢复备份" ref={dialog} tabIndex={-1}>
-        <div className="confirm-icon"><ArchiveRestore size={22} /></div>
-        <h2>恢复这份同步前备份？</h2>
-        <p>{backup.backupFileCount} 个会话 · {formatDate(backup.createdAt)}</p>
-        <p>目标账号　{targetName} · {backup.target?.deployment === "Claude-3p" ? "第三方模式" : "普通模式"}</p>
-        <p>工作区　{backup.target?.profileId || backup.target?.profile_id}</p>
-        {backup.backupFileCount === 0 && <p className="form-error">这是一份空列表备份，恢复后此工作区的会话入口将清空。</p>}
-        <p>恢复会替换目标列表。工具会先备份当前状态，供你撤销本次恢复。</p>
-        {backup.integrity === "legacy" && <p>这是旧版备份，未保存逐文件校验值。</p>}
-        {backup.contextFileCount > 0 && <p>还会恢复 {backup.contextFileCount} 个共享文件，影响本机使用它们的其他账号。</p>}
-        <div className="confirm-actions">
-          <button type="button" className="secondary-button" data-autofocus disabled={pending} onClick={onCancel}>取消</button>
-          <button type="button" className="primary-button" disabled={pending} onClick={onConfirm}><ArchiveRestore size={16} />确认恢复</button>
-        </div>
-      </section>
-    </div>
-  );
 }
 
 export function PackageDialog({ mode, file, uploadId, source, selectedIndexes, pending, onClose, onSubmit, progress, cancelUpload }) {

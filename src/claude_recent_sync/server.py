@@ -27,6 +27,7 @@ from typing import Any
 from . import __version__
 from .cli import ClaudeLayout, SyncError, default_claude_dir, default_projects_dir, doctor_profile
 from .bundles import MAX_BYTES, check_password, export_bundle, open_bundle, private_dir
+from .restore_preview import RestorePreviews
 from .storage import package_inventory
 from .transfers import AccountTransfers, restore_import
 from .workflow import (
@@ -129,6 +130,7 @@ class JobManager:
         self.lock = threading.RLock()
         self.jobs: dict[str, dict[str, Any]] = {}
         self.running_id: str | None = None
+        self.restore_previews = RestorePreviews(layout)
 
     def _new_job(self, operation: str, *, automatic: bool) -> dict[str, Any]:
         if self.running_id:
@@ -327,16 +329,20 @@ class JobManager:
         data = JsonStore(config).read(None)
         return isinstance(data, dict) and data.get("deploymentMode") != "3p"
 
-    def start_restore(self, *, backup_id: str) -> str:
+    def start_restore(self, *, backup_id: str, restore_plan_id: str | None = None) -> str:
         def run(progress):
             from .workflow import resolve_backup
             directory, manifest = resolve_backup(self.layout, backup_id)
             if manifest.get("kind") == "account-import":
                 progress("restore", "恢复账号与记忆", "running")
-                return restore_import(directory, self.layout)
-            return restore_backup_workflow(self.layout, backup_id, progress=progress)
+                return restore_import(directory, self.layout, review=review)
+            return restore_backup_workflow(self.layout, backup_id, progress=progress, review=review)
 
-        return self._start("restore", run, metadata={"backupId": backup_id})
+        with self.lock:
+            if self.running_id:
+                raise SyncError("另一个任务正在运行，请等待完成。")
+            review = self.restore_previews.consume(backup_id, restore_plan_id)
+            return self._start("restore", run, metadata={"backupId": backup_id})
 
     def get(self, job_id: str) -> dict[str, Any] | None:
         with self.lock:
@@ -822,11 +828,12 @@ class AppRequestHandler(BaseHTTPRequestHandler):
                 job_id = self.context.open_account(body)
             self.send_json({"jobId": job_id}, status=HTTPStatus.ACCEPTED)
             return
-        if path == "/api/restore":
+        if path in {"/api/restore/preview", "/api/restore"}:
             backup_id = required_text(body, "backupId", "备份编号")
-            if "/" in backup_id or backup_id in {".", ".."}:
-                raise SyncError("备份编号无效。")
-            job_id = self.context.jobs.start_restore(backup_id=backup_id)
+            if path == "/api/restore/preview":
+                self.send_json(self.context.jobs.restore_previews.preview(backup_id))
+                return
+            job_id = self.context.jobs.start_restore(backup_id=backup_id, restore_plan_id=body.get("restorePlanId"))
             self.send_json({"jobId": job_id}, status=HTTPStatus.ACCEPTED)
             return
         if path == "/api/settings":
