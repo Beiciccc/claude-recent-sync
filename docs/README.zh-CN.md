@@ -68,6 +68,12 @@ open "$HOME/Applications/Claude Recent Sync.app"
 
 自检不能判定模型是否会用到每条旧消息。Claude Code 会压缩长对话，且项目记忆有载入限制。请参阅 [Claude Code 项目记忆说明](https://code.claude.com/docs/zh-CN/memory)。Claude.ai 账号记忆另有[官方导入导出流程](https://support.claude.com/en/articles/12123587-import-and-export-your-memory-from-claude)。
 
+### 在本机演练续聊
+
+在支持 `sandbox-exec` 的 macOS 上，进入仓库运行 `python3 -B scripts/check_code_resume.py`。也可以加上 `--binary /路径/claude` 指定 Claude Code 客户端。
+
+脚本创建两个临时工作区，用虚构会话演练 A → B → A。客户端的网络访问仅限本机测试服务。演练检查前两轮对话、项目记忆和指令是否随原会话进入请求，并检查新会话和不同项目之间的隔离。演练不会切换真实账号，也无法验证 Desktop 登录、侧栏刷新或云端模型回答。
+
 ## 迁移到另一台 Mac
 
 **原 Mac** 选择来源账号、工作区和会话范围。即使没有目标账号也可导出。点击 **导出来源账号**，按需包含全局记忆，单独妥善保存口令，下载 `.crsync` 文件。自行使用移动硬盘、AirDrop 等方式传输。工具不会替你上传到云端。

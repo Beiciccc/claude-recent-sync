@@ -77,6 +77,10 @@ The service stops automatic writes for ambiguous workspaces, corrupt records, an
 
 File availability cannot guarantee model recall. Long conversations can be compacted and [Claude Code project memory](https://code.claude.com/docs/en/memory) has loading limits. Claude.ai account memory has a [separate official import and export workflow](https://support.claude.com/en/articles/12123587-import-and-export-your-memory-from-claude).
 
+### Rehearse a switch with the local Code client
+
+On macOS with `sandbox-exec` available, run `python3 -B scripts/check_code_resume.py` from this checkout. Use `--binary /path/to/claude` to select a different Claude Code executable. The script creates two disposable workspaces, starts a loopback-only model stub and exercises A → B → A through the watcher. It checks that both turns, project memory and instructions reach the client request. It also checks that a new session and a different project stay separate. All messages and identities are synthetic. This does not exercise Desktop login, sidebar refresh or a hosted model.
+
 ## Move to another Mac
 
 **On the source Mac**, choose the account, workspace and sessions. You can export without a target. Click **导出来源账号**, decide whether to include global memory, save the passphrase separately and download the encrypted `.crsync` file. Transfer it yourself using a drive, AirDrop or another channel you trust.
