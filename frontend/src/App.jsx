@@ -1,3 +1,4 @@
+import Comparison from "./Comparison";
 import {
   Activity,
   AlertCircle,
@@ -29,7 +30,6 @@ import {
   PanelLeftOpen,
   Pencil,
   RefreshCw,
-  Search,
   Settings,
   ShieldCheck,
   Sparkles,
@@ -38,16 +38,9 @@ import {
   UserRound,
   X,
 } from "lucide-react";
-import { forwardRef, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { forwardRef, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 
 const terminalStatuses = new Set(["success", "warning", "failed"]);
-const filters = [
-  ["all", "全部"],
-  ["added", "新增"],
-  ["updated", "更新"],
-  ["deleted", "删除"],
-  ["unchanged", "一致"],
-];
 const views = [
   { id: "sync", label: "账号同步", icon: ArrowLeftRight },
   { id: "history", label: "运行记录", icon: History },
@@ -229,19 +222,8 @@ function eventDestination(event, accounts) {
 
 function healthLabel(health) {
   if (!health) return "检查中";
-  if (health.ok) return "记录完整";
-  return `${health.invalidIndexes.length + health.missingTranscripts.length} 项异常`;
-}
-
-function StatusBadge({ kind, branchChanged = false }) {
-  const labels = {
-    added: "新增",
-    updated: branchChanged ? "分支更新" : "更新",
-    deleted: "删除",
-    unchanged: "一致",
-    shared: "共享",
-  };
-  return <span className={`status-badge status-${kind}`}>{labels[kind] || kind}</span>;
+  if (health.ok) return health.sampledTranscripts ? "快检通过" : "检查通过";
+  return `${health.invalidIndexes.length + health.missingTranscripts.length + (health.invalidTranscripts?.length || 0)} 项异常`;
 }
 
 function AppMark({ size = 24, className = "" }) {
@@ -354,7 +336,7 @@ function AccountPanel({ role, data, accounts, value, onChange, onProfileChange, 
   );
 }
 
-function SummaryStrip({ counts }) {
+function SummaryStrip({ counts, onFilter }) {
   const items = [
     ["added", "新增", counts.added],
     ["updated", "更新", counts.updated],
@@ -364,91 +346,14 @@ function SummaryStrip({ counts }) {
   return (
     <div className="summary-strip" role="group" aria-label="同步差异摘要">
       {items.map(([kind, label, value]) => (
-        <div className={`summary-item summary-${kind}`} key={kind}>
+        <button type="button" className={`summary-item summary-${kind}`} key={kind}
+          onClick={() => onFilter({ tab: "sessions", kind })} title={`查看${label}会话`}>
           <span><i aria-hidden="true" />{label}</span>
           <strong>{value}</strong>
-        </div>
+        </button>
       ))}
     </div>
   );
-}
-
-function SessionSide({ data, emptyLabel }) {
-  if (!data) {
-    return <span className="empty-side">{emptyLabel}</span>;
-  }
-  return (
-    <div className="session-side">
-      <div className="session-side-primary">
-        <span>{data.completedTurns ?? 0} 轮</span>
-        <span>{formatDate(data.lastActivityAtIso)}</span>
-      </div>
-      <code title={data.cliSessionId}>{shortId(data.cliSessionId)}</code>
-    </div>
-  );
-}
-
-function SessionTable({ sessions, filtered, ready, noAccounts }) {
-  if (!sessions.length) {
-    return (
-      <div className="empty-state">
-        <span className="empty-icon">{filtered ? <Search size={20} /> : <FileCheck2 size={20} />}</span>
-        <strong>{filtered ? "没有匹配的会话" : noAccounts ? "未检测到可用账号" : !ready ? "选择来源与目标账号后显示差异" : "两端都还没有会话"}</strong>
-      </div>
-    );
-  }
-  return (
-    <div className="session-table">
-      <div className="session-table-head">
-        <span>状态</span>
-        <span>会话</span>
-        <span>来源记录</span>
-        <span>目标记录</span>
-      </div>
-      {sessions.map((item) => {
-        const main = item.source || item.target;
-        return (
-          <div className="session-row" key={item.indexName}>
-            <div className="session-status-cell">
-              <StatusBadge kind={item.kind} branchChanged={item.branchChanged} />
-            </div>
-            <div className="session-identity">
-              <strong title={main?.title}>{main?.title || "无标题会话"}</strong>
-              <span title={main?.cwd}>
-                <Folder size={13} />
-                {main?.cwd || "未记录目录"}
-              </span>
-            </div>
-            <SessionSide data={item.source} emptyLabel="来源无此会话" />
-            <SessionSide data={item.target} emptyLabel="目标无此会话" />
-          </div>
-        );
-      })}
-    </div>
-  );
-}
-
-function MemoryTable({ plan }) {
-  if (!plan?.files?.length) {
-    return (
-      <div className="memory-comparison">
-        <div className="empty-state"><span className="empty-icon"><Library size={20} /></span><strong>没有关联记忆文件</strong></div>
-      </div>
-    );
-  }
-  return <section className="memory-comparison" aria-label="记忆文件比较">
-    <div className="memory-counts">
-      <span>新增 <strong>{plan.counts.added}</strong></span>
-      <span>更新 <strong>{plan.counts.updated}</strong></span>
-      <span>删除 <strong>{plan.counts.deleted}</strong></span>
-      <span>{plan.counts.shared ? "共享" : "一致"} <strong>{plan.counts.shared || plan.counts.unchanged}</strong></span>
-    </div>
-    {plan.files.map((file) => <div className="memory-file" key={file.path}>
-      <StatusBadge kind={file.kind} />
-      <span>{file.path}</span>
-      <small>{file.size < 1024 ? `${file.size} B` : `${(file.size / 1024).toFixed(1)} KB`}</small>
-    </div>)}
-  </section>;
 }
 
 function SyncProgress({ job, onClose }) {
@@ -817,9 +722,7 @@ export default function App() {
   const [state, setState] = useState(null);
   const [historyData, setHistoryData] = useState(null);
   const [view, setView] = useState("sync");
-  const [syncTab, setSyncTab] = useState("sessions");
-  const [filter, setFilter] = useState("all");
-  const [search, setSearch] = useState("");
+  const [focusFilter, setFocusFilter] = useState(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState(null);
@@ -856,6 +759,7 @@ export default function App() {
 
   const loadState = useCallback(async (nextSelection = selection, silent = false) => {
     const request = ++requestNumber.current;
+    setFocusFilter(null);
     setDirty(true);
     if (!silent) setRefreshing(true);
     try {
@@ -1107,20 +1011,6 @@ export default function App() {
     }
   };
 
-  const filteredSessions = useMemo(() => {
-    if (!state) return [];
-    const normalized = search.trim().toLowerCase();
-    return state.plan.sessions.filter((item) => {
-      if (filter !== "all" && item.kind !== filter) return false;
-      if (!normalized) return true;
-      const source = item.source || {};
-      const target = item.target || {};
-      return [source.title, target.title, source.cwd, target.cwd, source.cliSessionId, target.cliSessionId]
-        .filter(Boolean)
-        .some((value) => String(value).toLowerCase().includes(normalized));
-    });
-  }, [filter, search, state]);
-
   if (loading) {
     return (
       <main className="boot-screen">
@@ -1157,6 +1047,7 @@ export default function App() {
   const railLabel = (label) => (sidebarCollapsed ? { "aria-label": label, title: label } : {});
 
   const navigate = (next) => {
+    setFocusFilter(null);
     setView(next);
     setDrawerOpen(false);
     window.scrollTo({ top: 0 });
@@ -1376,50 +1267,12 @@ export default function App() {
                 </details>
               )}
 
-              <SummaryStrip counts={state.plan.counts} />
-
-              <div className="view-switch" role="group" aria-label="比较内容">
-                <button type="button" aria-pressed={syncTab === "sessions"} className={syncTab === "sessions" ? "active" : ""}
-                  onClick={() => setSyncTab("sessions")}>
-                  <FileCheck2 size={15} />会话比较<span>{state.plan.counts.all}</span>
-                </button>
-                <button type="button" aria-pressed={syncTab === "memory"} className={syncTab === "memory" ? "active" : ""}
-                  onClick={() => setSyncTab("memory")}>
-                  <Library size={15} />记忆比较<span>{state.memoryPlan?.files?.length ?? 0}</span>
-                </button>
-              </div>
-
-              {syncTab === "sessions" && (
-                <section className="comparison-panel" aria-label="会话比较">
-                  <div className="comparison-toolbar">
-                    <div className="filter-pills" role="group" aria-label="按状态筛选">
-                      {filters.map(([value, label]) => (
-                        <button
-                          type="button"
-                          key={value}
-                          className={filter === value ? "active" : ""}
-                          aria-pressed={filter === value}
-                          onClick={() => setFilter(value)}
-                        >
-                          {label}
-                          <span>{state.plan.counts[value]}</span>
-                        </button>
-                      ))}
-                    </div>
-                    <label className="search-box">
-                      <Search size={16} />
-                      <input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="搜索会话或目录" aria-label="搜索会话或目录" />
-                      {search && (
-                        <button type="button" aria-label="清除搜索" title="清除搜索" onClick={() => setSearch("")}>
-                          <X size={14} />
-                        </button>
-                      )}
-                    </label>
-                  </div>
-                  <SessionTable sessions={filteredSessions} filtered={Boolean(search.trim()) || filter !== "all"} ready={bothChosen} noAccounts={noAccounts} />
-                </section>
+              {bothChosen && !sameProfile && (
+                <>
+                  <SummaryStrip counts={state.plan.counts} onFilter={setFocusFilter} />
+                  <Comparison snapshot={state} loading={refreshing || dirty} focusFilter={focusFilter} />
+                </>
               )}
-              {syncTab === "memory" && <MemoryTable plan={state.memoryPlan} />}
             </>
           )}
 
