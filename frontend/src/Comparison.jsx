@@ -1,19 +1,32 @@
 import {
-  ArrowDownWideNarrow, Check, ChevronDown, ChevronLeft, ChevronRight, Copy, FileCheck2, Folder,
-  GitBranch, Library, ListFilter, LoaderCircle, Search, X,
+  AlertTriangle, ArrowDownWideNarrow, Check, ChevronDown, ChevronLeft, ChevronRight, Copy, FileCheck2, Folder,
+  GitBranch, Info, Library, ListFilter, LoaderCircle, Paperclip, Search, X,
 } from "lucide-react";
 import { useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
-  filterRows, indexRows, memoryScope, pageSize, sessionFields, sessionTitle, statusLabels,
+  fileCategory, filterRows, indexRows, pageSize, payloadCategories, sessionFields, sessionTitle, statusLabels,
 } from "./comparisonData";
 import "./comparison.css";
 
-const tabs = [
-  { id: "sessions", label: "会话比较", icon: FileCheck2 },
-  { id: "memory", label: "记忆比较", icon: Library },
+const localTabs = [
+  {
+    id: "sessions", label: "会话比较", icon: FileCheck2, search: "搜索会话或目录",
+    placeholder: "搜索会话、项目路径或 ID", columns: ["会话与项目", "来源记录", "目标记录"], item: "会话",
+  },
+  {
+    id: "memory", label: "记忆比较", icon: Library, search: "搜索记忆文件或路径",
+    placeholder: "搜索文件名、路径或范围", columns: ["记忆文件", "范围", "大小"], item: "记忆文件",
+  },
 ];
-const defaults = { kind: "all", sort: "default", search: "", page: 1 };
-const initialView = { tab: "sessions", sessions: defaults, memory: defaults };
+const packageTabs = [
+  ...localTabs,
+  {
+    id: "payload", label: "转录与附件", icon: Paperclip, search: "搜索转录、附件或文件历史",
+    placeholder: "搜索文件名、路径或类型", columns: ["文件与目录", "类型", "大小"], item: "文件",
+  },
+];
+const defaults = { kind: "all", sort: "default", search: "", page: 1, category: "" };
+const initialView = { tab: "sessions", sessions: defaults, memory: defaults, payload: defaults };
 const empty = [];
 const shortTime = new Intl.DateTimeFormat("zh-CN", {
   month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hourCycle: "h23",
@@ -32,7 +45,8 @@ function bytes(size) {
   if (!Number.isFinite(size)) return "—";
   if (size < 1024) return `${size} B`;
   if (size < 1024 ** 2) return `${(size / 1024).toFixed(1)} KB`;
-  return `${(size / 1024 ** 2).toFixed(1)} MB`;
+  if (size < 1024 ** 3) return `${(size / 1024 ** 2).toFixed(1)} MB`;
+  return `${(size / 1024 ** 3).toFixed(1)} GB`;
 }
 
 function Status({ row }) {
@@ -63,21 +77,27 @@ function Side({ record, label }) {
   );
 }
 
-function RowSummary({ row, memory }) {
+function RowSummary({ row, tab }) {
+  const file = tab !== "sessions";
   const record = row.source || row.target;
-  const title = memory ? row.path.split("/").pop() : sessionTitle(record);
-  const dir = memory ? row.path.slice(0, -(title.length + 1)) : record?.cwd || record?.originCwd;
-  const path = typeof dir === "string" && dir ? dir : memory ? "全局目录" : "未记录目录";
+  const title = file ? row.path.split("/").pop() : sessionTitle(record);
+  const dir = file ? row.path.slice(0, -(title.length + 1)) : record?.cwd || record?.originCwd;
+  const path = typeof dir === "string" && dir ? dir : tab === "memory" ? "全局目录" : "未记录目录";
   return (
     <summary className="cmp-grid">
       <Status row={row} />
       <span className="cmp-identity">
-        <strong title={title}>{title}</strong>
+        <span className="cmp-name">
+          <strong title={title}>{title}</strong>
+          {row.targetAhead && (
+            <span className="cmp-ahead"><AlertTriangle size={13} aria-hidden="true" />目标进度较新</span>
+          )}
+        </span>
         <span title={path}><Folder size={13} aria-hidden="true" /><span className="cmp-path"><bdi dir="ltr">{path}</bdi></span></span>
       </span>
-      {memory ? (
+      {file ? (
         <>
-          <span className="cmp-scope">{memoryScope(row)}</span>
+          <span className="cmp-scope">{fileCategory(row, tab)}</span>
           <span className="cmp-size">{bytes(row.size)}</span>
         </>
       ) : (
@@ -116,16 +136,23 @@ const memoryActions = {
   unchanged: "本机文件与迁移包中的内容一致。",
   shared: "本机账号共用此文件。同步会话索引时不会覆盖它。",
 };
+const payloadActions = {
+  added: "将在本机写入迁移包中的文件。",
+  updated: "迁移包将覆盖本机相同路径的文件。",
+  unchanged: "本机文件与迁移包中的内容一致。",
+};
+const actions = { sessions: sessionActions, memory: memoryActions, payload: payloadActions };
 
-function RowDetails({ row, memory }) {
+function RowDetails({ row, tab }) {
   const [copied, setCopied] = useState("");
   const [showAll, setShowAll] = useState(false);
-  const name = memory ? row.path : row.indexName;
-  const fields = memory ? [] : sessionFields(row);
+  const file = tab !== "sessions";
+  const name = file ? row.path : row.indexName;
+  const fields = file ? [] : sessionFields(row);
   const differences = fields.filter((field) => field.changed);
   const hasOtherFields = differences.length > 0 && differences.length < fields.length;
   const visibleFields = hasOtherFields && !showAll ? differences : fields;
-  const action = memory ? memoryActions[row.kind] : sessionActions[row.branchChanged ? "branchChanged" : row.kind];
+  const action = actions[tab][row.branchChanged ? "branchChanged" : row.kind];
   const sides = ["source", "target"].filter((side) => row[side]);
   async function copy() {
     try {
@@ -140,7 +167,8 @@ function RowDetails({ row, memory }) {
       <div className="cmp-impact">
         <span>
           {action}
-          {!memory && row.kind === "updated" && !differences.length && "下方常用字段一致，差异位于其他索引数据中。"}
+          {row.targetAhead && "覆盖前请核对两端的对话轮数与最近活动时间。"}
+          {!file && row.kind === "updated" && !differences.length && "下方常用字段一致，差异位于其他索引数据中。"}
         </span>
         {hasOtherFields && (
           <button type="button" aria-expanded={showAll} onClick={() => setShowAll(!showAll)}>
@@ -167,31 +195,31 @@ function RowDetails({ row, memory }) {
         </table>
       )}
       <div className="cmp-metadata">
-        <span>{memory ? "相对路径" : "索引文件"}</span>
+        <span>{file ? "相对路径" : "索引文件"}</span>
         <code>{name}</code>
         <button type="button" onClick={copy}>
           {copied === "已复制" ? <Check size={13} aria-hidden="true" /> : <Copy size={13} aria-hidden="true" />}
-          <span aria-live="polite">{copied || (memory ? "复制路径" : "复制文件名")}</span>
+          <span aria-live="polite">{copied || (file ? "复制路径" : "复制文件名")}</span>
         </button>
       </div>
-      {memory && row.currentSha256 && (
+      {file && row.currentSha256 && (
         <div className="cmp-metadata"><span>本机 SHA-256</span><code>{row.currentSha256}</code></div>
       )}
     </div>
   );
 }
 
-function ComparisonRow({ row, memory }) {
+function ComparisonRow({ row, tab }) {
   const [open, setOpen] = useState(false);
   return (
     <details onToggle={(event) => setOpen(event.currentTarget.open)}>
-      <RowSummary row={row} memory={memory} />
-      {open && <RowDetails row={row} memory={memory} />}
+      <RowSummary row={row} tab={tab} />
+      {open && <RowDetails row={row} tab={tab} />}
     </details>
   );
 }
 
-function FilterBar({ result, options, change, memory, available }) {
+function FilterBar({ result, options, change, file, available }) {
   const { counts } = result;
   const kinds = Object.keys(statusLabels).filter((key) => {
     if (key === "all" || key === options.kind) return true;
@@ -205,6 +233,7 @@ function FilterBar({ result, options, change, memory, available }) {
           <button type="button" key={kind} aria-pressed={options.kind === kind} onClick={() => change({ kind })}
             title={kind === "branchChanged" ? "仅查看更新中切换了对话分支的会话" : undefined}>
             {kind === "branchChanged" && <GitBranch size={13} aria-hidden="true" />}
+            {kind === "targetAhead" && <AlertTriangle size={13} aria-hidden="true" />}
             {statusLabels[kind]}<span>{counts[kind]}</span>
           </button>
         ))}
@@ -219,9 +248,25 @@ function FilterBar({ result, options, change, memory, available }) {
       <label className="cmp-select">
         <ArrowDownWideNarrow size={14} aria-hidden="true" />
         <select aria-label="排序方式" value={options.sort} onChange={(event) => change({ sort: event.target.value })}>
-          <option value="default">{memory ? "文件路径" : "最近活动"}</option>
+          <option value="default">{file ? "文件路径" : "最近活动"}</option>
           <option value="changes">变更优先</option>
-          <option value={memory ? "size" : "title"}>{memory ? "文件大小" : "会话标题"}</option>
+          <option value={file ? "size" : "title"}>{file ? "文件大小" : "会话标题"}</option>
+        </select>
+        <ChevronDown size={13} aria-hidden="true" />
+      </label>
+    </div>
+  );
+}
+
+function PayloadScope({ category, change }) {
+  return (
+    <div className="cmp-payload-scope">
+      <span><Info size={14} aria-hidden="true" />这些文件由本机账号共用，更新后也会影响其他账号。</span>
+      <label className="cmp-select">
+        <Paperclip size={14} aria-hidden="true" />
+        <select aria-label="按文件类型筛选" value={category} onChange={(event) => change({ category: event.target.value })}>
+          <option value="">全部类型</option>
+          {Object.entries(payloadCategories).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
         </select>
         <ChevronDown size={13} aria-hidden="true" />
       </label>
@@ -261,14 +306,21 @@ export default function Comparison({ snapshot, loading, focusFilter }) {
   const base = useId();
   const buttons = useRef({});
   const searchInput = useRef(null);
-  const { tab } = view;
+  const plans = { sessions: snapshot.plan, memory: snapshot.memoryPlan, payload: snapshot.payloadPlan };
+  const tabs = plans.payload?.files?.length ? packageTabs : localTabs;
+  const active = tabs.find((item) => item.id === view.tab) || tabs[0];
+  const tab = active.id;
   const options = view[tab];
-  const memory = tab === "memory";
-  const data = { sessions: snapshot.plan?.sessions || empty, memory: snapshot.memoryPlan?.files || empty };
+  const file = tab !== "sessions";
+  const data = {
+    sessions: plans.sessions?.sessions || empty,
+    memory: plans.memory?.files || empty,
+    payload: plans.payload?.files || empty,
+  };
   const rows = data[tab];
-  const index = useMemo(() => indexRows(rows, memory), [rows, memory]);
+  const index = useMemo(() => indexRows(rows, tab), [rows, tab]);
   const result = useMemo(() => filterRows(index, options), [index, options]);
-  const filtered = options.kind !== "all" || Boolean(options.search.trim());
+  const filtered = options.kind !== "all" || Boolean(options.search.trim() || options.category);
   const pair = JSON.stringify([snapshot.source, snapshot.target].map((side) => [
     side?.accountKey || side?.accountId, side?.profileId,
   ]));
@@ -281,31 +333,36 @@ export default function Comparison({ snapshot, loading, focusFilter }) {
     buttons.current[id]?.scrollIntoView({ block: "start" });
   }
   function keyTab(event) {
-    const other = memory ? "sessions" : "memory";
-    const keys = { Home: "sessions", End: "memory", ArrowLeft: other, ArrowRight: other };
-    const next = keys[event.key];
+    const index = tabs.indexOf(active);
+    const keys = {
+      Home: 0, End: tabs.length - 1,
+      ArrowLeft: (index + tabs.length - 1) % tabs.length,
+      ArrowRight: (index + 1) % tabs.length,
+    };
+    const next = tabs[keys[event.key]]?.id;
     if (!next) return;
     event.preventDefault();
     setView({ ...view, tab: next });
     buttons.current[next]?.focus();
   }
 
-  useLayoutEffect(() => { setView(initialView); }, [pair]);
+  useLayoutEffect(() => { setView(initialView); }, [pair, tabs]);
 
   // Each click on a summary sends a fresh command, including repeated clicks on the same status.
   useLayoutEffect(() => {
     if (!focusFilter) return;
-    const next = focusFilter.tab === "memory" ? "memory" : "sessions";
+    const next = focusFilter.tab || "sessions";
+    if (!tabs.some(({ id }) => id === next)) return;
     const kind = Object.prototype.hasOwnProperty.call(statusLabels, focusFilter.kind) ? focusFilter.kind : "all";
     setView((current) => ({ ...current, tab: next, [next]: { ...defaults, kind } }));
     focusTab(next);
-  }, [focusFilter]);
+  }, [focusFilter, tabs]);
 
   const start = (result.current - 1) * pageSize + 1;
   const range = result.pages > 1 ? `${start}–${start + result.rows.length - 1} / ` : "";
   return (
     <section className="crs-compare" aria-label="差异比较" aria-busy={Boolean(loading)}>
-      <div className="cmp-head">
+      <div className={tabs === packageTabs ? "cmp-head cmp-with-payload" : "cmp-head"}>
         <div role="tablist" aria-label="比较内容" onKeyDown={keyTab}>
           {tabs.map(({ id, label, icon: Icon }) => (
             <button type="button" role="tab" key={id} id={base + id} aria-selected={tab === id}
@@ -318,8 +375,7 @@ export default function Comparison({ snapshot, loading, focusFilter }) {
         <div className="cmp-search">
           <Search size={15} aria-hidden="true" />
           <input type="search" value={options.search} ref={searchInput} autoComplete="off"
-            placeholder={memory ? "搜索文件名、路径或范围" : "搜索会话、项目路径或 ID"}
-            aria-label={memory ? "搜索记忆文件或路径" : "搜索会话或目录"}
+            placeholder={active.placeholder} aria-label={active.search}
             onChange={(event) => change({ search: event.target.value })} />
           {options.search && (
             <button type="button" aria-label="清除搜索" onClick={() => { change({ search: "" }); searchInput.current.focus(); }}>
@@ -334,29 +390,33 @@ export default function Comparison({ snapshot, loading, focusFilter }) {
             <div className="cmp-blank" role="status"><LoaderCircle size={20} className="spin" aria-hidden="true" />正在更新比较结果</div>
           ) : (
             <>
-              <FilterBar result={result} options={options} change={change} memory={memory}
-                available={memory ? snapshot.memoryPlan?.counts : snapshot.plan?.counts} />
+              <FilterBar result={result} options={options} change={change} file={file} available={plans[tab]?.counts} />
+              {tab === "payload" && <PayloadScope category={options.category} change={change} />}
               <div className={filtered ? "cmp-hint" : "visually-hidden"}>
-                <span role="status">{range}{result.total} {memory ? "个文件" : "个会话"}</span>
+                <span role="status">{range}{result.total} {file ? "个文件" : "个会话"}</span>
                 <span>搜索和筛选不会改变同步范围</span>
               </div>
               {result.total > 0 ? (
-                <div className={memory ? "cmp-memory" : "cmp-sessions"} key={snapshot.planId}>
+                <div className={file ? "cmp-files" : "cmp-sessions"} key={snapshot.planId}>
                   <div className="cmp-grid cmp-columns" aria-hidden="true">
-                    <span>状态</span><span>{memory ? "记忆文件" : "会话与项目"}</span>
-                    <span>{memory ? "范围" : "来源记录"}</span><span>{memory ? "大小" : "目标记录"}</span>
+                    <span>状态</span>{active.columns.map((column) => <span key={column}>{column}</span>)}
                   </div>
-                  {result.rows.map((row) => <ComparisonRow row={row} key={memory ? row.path : row.indexName} memory={memory} />)}
+                  {result.rows.map((row) => <ComparisonRow row={row} key={file ? row.path : row.indexName} tab={tab} />)}
                 </div>
               ) : (
                 <div className="cmp-blank">
                   {filtered ? (
                     <>
                       <Search size={20} aria-hidden="true" />
-                      {memory ? "没有匹配的记忆文件" : "没有匹配的会话"}
+                      没有匹配的{active.item}
                       <button type="button" onClick={() => { change(defaults); searchInput.current.focus(); }}>清除搜索与筛选</button>
                     </>
-                  ) : memory ? <><Library size={20} aria-hidden="true" />没有关联的记忆文件</> : <><FileCheck2 size={20} aria-hidden="true" />两端都还没有会话</>}
+                  ) : (
+                    <>
+                      <active.icon size={20} aria-hidden="true" />
+                      {file ? `没有关联的${active.item}` : "两端都还没有会话"}
+                    </>
+                  )}
                 </div>
               )}
               <Pagination result={result} onPage={(page) => { change({ page }); focusTab(tab); }} />

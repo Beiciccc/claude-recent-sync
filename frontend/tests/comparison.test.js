@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { filterRows, indexRows, memoryScope, pageSize, sessionFields, sessionTitle } from "../src/comparisonData.js";
+import { fileCategory, filterRows, indexRows, pageSize, sessionFields, sessionTitle } from "../src/comparisonData.js";
 
 const side = { title: "项目 10", cwd: "/Users/demo/Café", originCwd: "/Users/demo/Café", cliSessionId: "second" };
 const prior = { ...side, title: "Before", cliSessionId: "first", model: "demo-model" };
@@ -17,7 +17,7 @@ const sessions = [
   { kind: "unchanged", source: { title: "未改动" } },
 ];
 const lookup = (index, options) => filterRows(index, { search: "", kind: "all", page: 1, sort: "default", ...options });
-const records = indexRows(sessions, false);
+const records = indexRows(sessions, "sessions");
 
 test("session search covers either side, normalized paths, branch and index IDs", () => {
   for (const search of ["  before  SECOND ", "Cafe\u0301 first", "local_RUN.json", "ＭＯＤＥＬ"]) {
@@ -44,9 +44,9 @@ test("changes exclude retained and unchanged rows and count branch updates exact
 test("memory search distinguishes shared, project and global files and sorts by bytes", () => {
   const project = { path: "projects/-alpha/memory/MEMORY.md", currentSha256: "abcd", kind: "shared", size: 9 };
   const global = { path: "rules/style.md", kind: "shared", size: 1200 };
-  const memory = indexRows([project, global], true);
-  assert.equal(memoryScope(project), "项目记忆");
-  assert.equal(memoryScope(global), "全局记忆");
+  const memory = indexRows([project, global], "memory");
+  assert.equal(fileCategory(project, "memory"), "项目记忆");
+  assert.equal(fileCategory(global, "memory"), "全局记忆");
   assert.deepEqual(lookup(memory, { search: "全局" }).rows, [global]);
   assert.deepEqual(lookup(memory, { search: "alpha ABC" }).rows, [project]);
   assert.deepEqual(lookup(memory, { kind: "shared", sort: "size" }).rows, [global, project]);
@@ -55,7 +55,7 @@ test("memory search distinguishes shared, project and global files and sorts by 
 
 test("pagination follows filtering and stable sorting, and clamps after a refresh", () => {
   const large = Array.from({ length: pageSize * 100 + 1 }, (_, i) => ({ kind: "added", source: { title: "会话 " + i } }));
-  const index = indexRows(large, false);
+  const index = indexRows(large, "sessions");
   assert.deepEqual(lookup(index, { page: 101 }).rows, [large[large.length - 1]]);
   assert.equal(lookup(index, { page: 50 }).rows.length, pageSize);
   const filtered = lookup(index, { page: 101, search: "会话 2000" });
@@ -73,4 +73,32 @@ test("details highlight visible field changes and handle missing or malformed re
   assert.equal(sessionFields(sessions[2]).some((field) => field.changed), false);
   assert.equal(sessionTitle({ invalid: true }), "无效的会话索引");
   assert.equal(sessionTitle({ title: { unexpected: true } }), "无标题会话");
+});
+
+test("a newer target and a branch switch are independently filterable within one update", () => {
+  const newer = { ...updated, targetAhead: true };
+  const aheadOnly = { ...newer, branchChanged: false };
+  const index = indexRows([updated, newer, aheadOnly], "sessions");
+  const { rows, counts } = lookup(index, { sort: "changes" });
+  assert.equal(counts.changed, 3);
+  assert.equal(counts.updated, 3);
+  assert.equal(counts.targetAhead, 2);
+  assert.equal(counts.branchChanged, 2);
+  assert.deepEqual(rows, [newer, aheadOnly, updated]);
+  assert.deepEqual(lookup(index, { kind: "targetAhead" }).rows, [newer, aheadOnly]);
+  assert.deepEqual(lookup(index, { kind: "branchChanged" }).rows, [updated, newer]);
+});
+
+test("package files use declared categories, even under projects, and keep file and status filters independent", () => {
+  const transcript = { path: "projects/-alpha/session.jsonl", kind: "updated", size: 313, category: "transcript" };
+  const artifact = { path: "projects/-alpha/session/notes.txt", kind: "added", size: 2200, category: "artifact" };
+  const history = { path: "file-history/session/xyz", kind: "unchanged", size: 1100, category: "history" };
+  const index = indexRows([transcript, artifact, history], "payload");
+  assert.equal(lookup(index, { search: "记忆" }).total, 0);
+  assert.deepEqual(lookup(index, { search: "转录 ALPHA", kind: "updated" }).rows, [transcript]);
+  assert.deepEqual(lookup(index, { category: "artifact", search: "附件" }).rows, [artifact]);
+  assert.deepEqual(lookup(index, { search: "文件历史" }).rows, [history]);
+  assert.equal(lookup(index, { category: "history", kind: "changed" }).total, 0);
+  assert.equal(lookup(index, { category: "artifact" }).counts.added, 1);
+  assert.deepEqual(lookup(index, { sort: "size" }).rows, [artifact, history, transcript]);
 });
