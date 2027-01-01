@@ -239,12 +239,15 @@ class JobManager:
     def _exact_profile(self, account, profile, *, source: bool):
         # The CLI accepts aliases, prefixes and mtime ranking. None of them are
         # reliable identities for a background write.
+        from .cli import NON_ACCOUNT_DIRS, index_files
+
         roots = (self.layout.code_sessions_dir, self.layout.local_agent_dir)
-        if (not self._valid_id(account) or account == "skills-plugin"
-                or not any(p.name == account and p.is_dir() for root in roots if root.is_dir() for p in root.iterdir())):
-            raise SyncError("账号已变化，请手动选择同步账号。")
-        if any(root.is_symlink() or (root / account).is_symlink() for root in roots):
+        if not self._valid_id(account) or account in NON_ACCOUNT_DIRS:
+            raise SyncError("账号标识无效，请手动选择同步账号。")
+        if self.layout.claude_dir.is_symlink() or any(root.is_symlink() or (root / account).is_symlink() for root in roots):
             raise SyncError("账号目录含符号链接，已跳过自动同步。")
+        if not any(p.name == account and p.is_dir() for root in roots if root.is_dir() for p in root.iterdir()):
+            raise SyncError("账号已变化，请手动选择同步账号。")
         profiles = self.layout.profile_ids_for_account(account)
         if profile is not None:
             profiles = [p for p in profiles if p == profile]
@@ -254,10 +257,7 @@ class JobManager:
                     or any((root / account / candidate).is_symlink() for root in roots)):
                 raise SyncError("工作区目录无效，请检查账号。")
             directory = self.layout.code_sessions_dir / account / candidate
-            indexes = list(directory.glob("local_*.json"))
-            if any(index.is_symlink() or not index.is_file() for index in indexes):
-                raise SyncError("会话索引无效，已跳过自动同步。")
-            if indexes:
+            if index_files(directory):
                 populated.append(candidate)
         if source and not populated:
             raise SyncError("来源账号没有可同步的 Code 会话。")

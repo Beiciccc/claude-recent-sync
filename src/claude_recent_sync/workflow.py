@@ -463,6 +463,8 @@ class JsonStore:
 
     def read(self, default: Any) -> Any:
         with self.lock:
+            if self.path.is_symlink() or not self.path.is_file():
+                return default
             try:
                 value = safe_load_json(self.path)
             except (ValueError, RecursionError):
@@ -471,6 +473,8 @@ class JsonStore:
 
     def write(self, value: Any) -> None:
         with self.lock:
+            if self.path.is_symlink() or (self.path.exists() and not self.path.is_file()):
+                raise SyncError("设置文件无效，请检查本地目录。")
             self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             temp_path = self.path.with_name(f".{self.path.name}.{uuid.uuid4().hex}")
             fd = os.open(temp_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
@@ -497,12 +501,12 @@ class HistoryStore:
     ACCOUNT_FIELDS = ("accountId", "profileId", "account_id", "profile_id", "accountKey", "deployment")
     NUMBERS = {"size", "sourceCount", "targetCountBefore", "targetCountAfter", "projectCount",
                "transcriptCount", "memoryFileCount", "memoryBytes", "all", "added", "updated",
-               "deleted", "retained", "unchanged", "branchChanged"}
+               "deleted", "retained", "unchanged", "branchChanged", "targetAhead"}
     FLAGS = {"automatic", "exactSame", "semanticSame", "globalMemoryPresent"}
     SUBFIELDS = {
         "source": ACCOUNT_FIELDS,
         "target": ACCOUNT_FIELDS,
-        "counts": ("all", "added", "updated", "deleted", "retained", "unchanged", "branchChanged"),
+        "counts": ("all", "added", "updated", "deleted", "retained", "unchanged", "branchChanged", "targetAhead"),
         "context": ("projectCount", "transcriptCount", "memoryFileCount", "memoryBytes",
                     "globalMemoryPresent", "storage"),
     }
@@ -541,6 +545,9 @@ class HistoryStore:
         line = json.dumps(self._summary(item), ensure_ascii=False, sort_keys=True).encode("utf-8") + b"\n"
         with self.lock:
             self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            if self.path.is_symlink() or (self.path.exists() and (
+                    not self.path.is_file() or self.path.stat().st_nlink != 1)):
+                raise SyncError("运行记录文件无效。")
             flags = os.O_RDWR | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
             with os.fdopen(os.open(self.path, flags, 0o600), "a+b") as fh:
                 os.fchmod(fh.fileno(), 0o600)
@@ -574,9 +581,11 @@ class HistoryStore:
             return []
         with self.lock:
             items = []
-            if self.path.is_symlink():
+            if self.path.is_symlink() or not self.path.is_file():
                 return []
             try:
+                if self.path.stat().st_nlink != 1:
+                    return []
                 stream = self.path.open("rb")
             except FileNotFoundError:
                 return []
@@ -592,7 +601,8 @@ class HistoryStore:
                         item = self._summary(value)
                         if item.get("operation") == "export":
                             path = self.path.parent / "exports" / Path(item.get("downloadUrl", "")).name
-                            item["downloadAvailable"] = path.is_file() and not path.is_symlink()
+                            item["downloadAvailable"] = (not path.parent.is_symlink()
+                                                         and not path.is_symlink() and path.is_file())
                         if item:
                             items.append(item)
                             if len(items) == limit:

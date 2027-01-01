@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import tempfile
 import threading
 import time
@@ -56,6 +57,25 @@ class StoreTests(IsolatedTest):
         path.write_bytes(b"\xff")
         self.assertEqual(store.read({}), {})
 
+    def test_private_storage_does_not_modify_linked_files(self):
+        other = self.home / "other"
+        other.write_text('{"autoSync": true, "id": "other"}')
+        original = other.read_bytes()
+        path = self.settings.store.path
+        path.parent.mkdir()
+        path.symlink_to(other)
+        self.assertFalse(self.settings.get()["autoSync"])
+        with self.assertRaises(SyncError):
+            self.settings.update({"autoSync": False})
+        self.assertTrue(path.is_symlink())
+        for link in (lambda: self.history.path.symlink_to(other), lambda: os.link(other, self.history.path)):
+            link()
+            self.assertEqual(self.history.list(), [])
+            with self.assertRaises(SyncError):
+                self.history.append({"id": "new"})
+            self.history.path.unlink()
+        self.assertEqual(other.read_bytes(), original)
+
     def test_history_contains_only_activity_summary(self):
         self.history.append({
             "id": "example", "status": "success", "mode": "merge", "downloadUrl": "/api/packages/" + "a" * 32 + ".crsync",
@@ -97,7 +117,7 @@ class StoreTests(IsolatedTest):
             self.assertLess(read.call_args.args[0], 1024 * 1024)
 
 
-class JobsTest(IsolatedTest):
+class JobFixture(IsolatedTest):
     def setUp(self):
         super().setUp()
         self.fixture = Fixture(self.home / "mac")
@@ -114,7 +134,34 @@ class JobsTest(IsolatedTest):
         self.fail("Job did not reach a terminal state")
 
 
-class JobTests(JobsTest):
+class JobTests(JobFixture):
+    @patch("claude_recent_sync.workflow.target_backend_processes", return_value=[])
+    def test_automatic_job_retains_unique_target_and_pauses_on_newer_progress(self, _processes):
+        target = self.fixture.target
+        existing = target.session_dir / "local_other.json"
+        original = existing.read_bytes()
+
+        def merge():
+            return self.wait(self.jobs.start_sync(source_value="account-a", target_value="account-b",
+                                                  automatic=True, settle_delay=0))
+
+        first = merge()
+        self.assertEqual(first["status"], "success", first["error"])
+        self.assertEqual(first["result"]["targetCountAfter"], 2)
+        self.assertEqual(existing.read_bytes(), original)
+        event = self.history.list()[0]
+        self.assertEqual(event["mode"], "merge")
+        self.assertEqual(event["counts"]["retained"], 1)
+        self.assertEqual(event["counts"]["targetAhead"], 0)
+        self.assertEqual(event["source"]["accountKey"], "Claude/account-a")
+        self.fixture.index(target, "main", "newer", "New local work", 50)
+        latest = target.session_dir / "local_main.json"
+        previous = latest.read_bytes()
+        second = merge()
+        self.assertEqual(second["status"], "failed")
+        self.assertIn("手动核对", second["error"])
+        self.assertEqual(latest.read_bytes(), previous)
+
     def test_history_disk_error_does_not_mask_result_or_block_later_jobs(self):
         def fail(progress):
             progress("write", "写入", "running")
@@ -172,7 +219,7 @@ class JobTests(JobsTest):
         self.assertIsNone(restarted.get("missing"))
 
 
-class WatcherTests(JobsTest):
+class WatcherTests(JobFixture):
     """Drive individual polls and a fake workflow, never a real background watcher."""
 
     def setUp(self):
