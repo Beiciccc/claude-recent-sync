@@ -29,3 +29,6 @@ claude-recent-sync-ui = "claude_recent_sync.server:main"
 [tool.hatch.build.targets.wheel]
 packages = ["src/claude_recent_sync"]
 exclude = ["**/* *.py"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"assets/app-icon.svg" = "claude_recent_sync/app-icon.svg"
