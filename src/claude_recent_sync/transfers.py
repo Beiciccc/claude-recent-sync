@@ -47,10 +47,26 @@ class AccountTransfers:
 
     def packages(self) -> dict[str, tuple[Path, dict]]:
         results = {}
-        for root in (self.state_dir / "imports").glob("*"):
-            data = safe_load_json(root / "manifest.json")
-            if isinstance(data, dict) and data.get("format") == 1:
-                results["package:" + root.name] = (root, data)
+        directory = self.state_dir / "imports"
+        if directory.is_symlink():
+            return results
+        for root in sorted(directory.glob("*")):
+            # A partial or unreadable import must not hide the user's local accounts.
+            manifest = root / "manifest.json"
+            try:
+                if (root.name.startswith(".") or root.is_symlink() or not root.is_dir()
+                        or manifest.is_symlink() or not manifest.is_file()
+                        or manifest.stat().st_size > 64 * 1024 ** 2):
+                    continue
+                data = safe_load_json(manifest)
+            except (OSError, UnicodeError, ValueError, RecursionError):
+                continue
+            if (not isinstance(data, dict) or data.get("format") != 1
+                    or any(not isinstance(data.get(field), str) or not data[field].strip()
+                           for field in ("accountId", "profileId", "deployment", "createdAt"))
+                    or type(data.get("indexCount")) is not int or data["indexCount"] <= 0):
+                continue
+            results["package:" + root.name] = (root, data)
         return results
 
     def accounts(self) -> list[dict[str, Any]]:
@@ -72,10 +88,24 @@ class AccountTransfers:
         self.catalog.identities.bind(key, email)
         return next(row for row in self.accounts() if row["key"] == key)
 
-    def identity(self, key):
-        row = next(row for row in self.accounts() if row["key"] == key)
+    def identity(self, key, rows=None):
+        if rows is None:
+            rows = self.accounts()
+        row = next((row for row in rows if row["key"] == key), None)
+        if row is None:
+            raise SyncError("选中的账号已不存在，请刷新账号列表。")
         return {"accountKey": key, "email": row["email"], "displayName": row["displayName"],
                 "deployment": row["deployment"]}
+
+    def package_summary(self, key, profile, rows):
+        identity = self.identity(key, rows)
+        row = next(row for row in rows if row["key"] == key)
+        if profile and profile != row["defaultProfileId"]:
+            raise SyncError("迁移包工作区不匹配，请重新选择来源。")
+        return {**identity, "accountId": row["accountId"], "profileId": row["defaultProfileId"],
+                "label": key, "sessionCount": row["sessionCount"], "newestSessionIso": row["createdAt"],
+                "health": {"ok": True, "invalidIndexes": [], "missingTranscripts": [],
+                           "invalidTranscripts": []}}
 
     def memory_plan(self, layout, ref, *, package=None, mapping=None, paths=None, include_global=True):
         rows = []
@@ -129,6 +159,9 @@ class AccountTransfers:
         if pair is None:
             raise SyncError("账号迁移包已不存在，请重新导入。")
         root, data = pair
+        if (not isinstance(data.get("sourceHome"), str) or not isinstance(data.get("roots"), list)
+                or not isinstance(data.get("context"), dict) or not isinstance(data.get("files"), list)):
+            raise SyncError("迁移包清单不完整，请重新导入。")
         mapping = PathMapping(data["sourceHome"], str(target_layout.projects_dir.parent.parent), mappings)
         project_paths = [{"source": row["cwd"], "target": mapping.text(row["cwd"]), "key": row["key"]}
                          for row in data["roots"]]
@@ -163,25 +196,34 @@ class AccountTransfers:
         empty = {"sessions": [], "changed": False, "counts": dict.fromkeys(
             ["all", "added", "updated", "deleted", "unchanged", "branchChanged"], 0)}
         if not source_key or not target_key:
-            target_summary = None
+            source_summary = target_summary = scope = None
+            if source_key:
+                if source_key.startswith("package:"):
+                    source_summary = self.package_summary(source_key, source_profile, rows)
+                else:
+                    source_layout, source = self.catalog.resolve(source_key, source_profile)
+                    source_summary = profile_summary(source_layout, source)
+                    source_summary.update(self.identity(source_key, rows))
+                    scope = account_context(source_layout, source)
+                    scope.pop("projectRoots", None)
             if target_key:
                 target_layout, target = self.catalog.resolve(target_key, target_profile)
                 target_summary = profile_summary(target_layout, target)
-                target_summary.update(self.identity(target_key))
-            message = "请选择来源账号。" if rows and target_key else "请先在 Claude Desktop 登录并创建一次 Code 会话。"
-            return {"accounts": rows, "source": None, "target": target_summary, "plan": empty,
-                    "planId": None, "context": None, "blockers": [message]}
+                target_summary.update(self.identity(target_key, rows))
+            message = "请选择目标账号。" if source_key else "请选择来源账号。"
+            if not any(not row.get("isPackage") for row in rows):
+                message = "请先在 Claude Desktop 登录并创建一次 Code 会话。"
+            return {"accounts": rows, "source": source_summary, "target": target_summary, "plan": empty,
+                    "planId": None, "context": scope, "blockers": [message], "generatedAt": iso_now(),
+                    "includeGlobal": include_global}
         target_layout, target = self.catalog.resolve(target_key, target_profile)
         is_package = source_key.startswith("package:")
         paths = []
         if is_package:
+            source_summary = self.package_summary(source_key, source_profile, rows)
             root, data, mapping, paths, source, scope = self._package_view(
                 source_key, target_layout, mappings or {}, include_global)
             source_layout = None
-            source_summary = {"accountId": source.account_id, "profileId": source.profile_id,
-                              "label": source_key, "sessionCount": data["indexCount"],
-                              "newestSessionIso": data["createdAt"],
-                              "health": {"ok": True, "invalidIndexes": [], "missingTranscripts": []}}
             fingerprint = file_sha256(root / "manifest.json")
             memory = self.memory_plan(target_layout, target, package=(root, data), mapping=mapping,
                                       paths=paths, include_global=include_global)
@@ -192,9 +234,9 @@ class AccountTransfers:
             scope.pop("projectRoots", None)
             fingerprint = context_signature(source_layout, source)
             memory = self.memory_plan(source_layout, source, include_global=include_global)
-        source_summary.update(self.identity(source_key))
+        source_summary.update(self.identity(source_key, rows))
         target_summary = profile_summary(target_layout, target)
-        target_summary.update(self.identity(target_key))
+        target_summary.update(self.identity(target_key, rows))
         blockers = []
         if source.session_dir.resolve() == target.session_dir.resolve():
             blockers.append("来源与目标相同。")
