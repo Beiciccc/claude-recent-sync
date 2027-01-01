@@ -178,7 +178,7 @@ class AccountTransfers:
             raise SyncError("迁移包清单不完整，请重新导入。")
         validate_manifest(data)
         mapping = PathMapping(data["sourceHome"], str(target_layout.projects_dir.parent.parent), mappings)
-        project_paths = [{"source": row["cwd"], "target": mapping.text(row["cwd"]), "key": row["key"]}
+        project_paths = [{"source": row["cwd"], "target": mapping.path(row["cwd"]), "key": row["key"]}
                          for row in data["roots"]]
         for row in project_paths:
             mapping.rules[data["sourceHome"] + "/.claude/projects/" + row["key"]] = (
@@ -375,8 +375,13 @@ class AccountTransfers:
                     destination = Path("projects", key_map[rel.parts[1]], *rel.parts[2:])
                 checked_destination(home, destination.as_posix())
                 staged = stage / destination
-                materialize_file(root / rel, staged, mapping,
-                                 metadata_only=rel.parts[:3] == ("global", "codex-context", "index"))
+                if rel.parts[0] == "file-history" or (
+                        rel.parts[0] == "projects" and rel.parts[2] != "memory" and rel.suffix != ".jsonl"):
+                    staged.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(root / rel, staged)
+                else:
+                    materialize_file(root / rel, staged, mapping,
+                                     metadata_only=rel.parts[:3] == ("global", "codex-context", "index"))
                 mutations.append({"relative": destination.as_posix(), "sha256": file_sha256(staged)})
                 if number % 500 == 0:
                     emit("prepare", "准备路径与记忆", "running", f"{number + 1} / {len(data['files'])}")

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import codecs
 import gzip
 import hashlib
 import hmac
@@ -160,7 +161,7 @@ def regular_files(root: Path):
 def _signature(path: Path) -> tuple[int, ...]:
     info = path.lstat()
     if not stat.S_ISREG(info.st_mode):
-        raise SyncError("来源包含链接或非普通文件，无法导出。")
+        raise SyncError("来源包含链接或非普通文件，无法迁移。")
     return info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_dev, info.st_ino
 
 
@@ -561,63 +562,207 @@ def validate_bundle(root: Path) -> dict[str, Any]:
         raise SyncError("迁移包清单或文件校验失败。") from exc
 
 
+# Recorded conversation fields are user content, even when an entire message
+# happens to be an absolute path. Runtime path fields are handled separately.
+CONTENT_FIELDS = {
+    "message", "messages", "prompt", "title", "summary", "description", "content", "text",
+    "input", "output", "tooluseresult", "history", "systemprompt", "body",
+}
+INDEX_PATH_SUFFIXES = ("path", "paths", "directory", "directories", "root", "cwd", "folder")
+
+
 class PathMapping:
     def __init__(self, source_home: str, target_home: str, overrides: dict[str, str] | None = None):
+        if (not _absolute(source_home) or not _absolute(target_home)
+                or (overrides is not None and not isinstance(overrides, dict))):
+            raise SyncError("项目映射必须是完整的绝对路径。")
         self.rules = dict(overrides or {})
         self.rules.setdefault(source_home, target_home)
-        for a, b in self.rules.items():
-            if (not isinstance(a, str) or not isinstance(b, str) or not a.startswith("/") or not b.startswith("/")
-                    or a == "/" or a.endswith("/") or b == "/" or "\x00" in a or "\x00" in b):
+        for source, target in self.rules.items():
+            if not _absolute(source) or not _absolute(target) or source.endswith("/") or not target.rstrip("/"):
                 raise SyncError("项目映射必须是完整的绝对路径。")
+        self._sources = None
+
+    def path(self, value: str) -> str:
+        """Match a complete directory prefix, including spaces, without cascading."""
+        if not value.startswith("/"):
+            return value
+        prefix = value
+        # A metadata string may start with a slash but contain megabytes of
+        # payload. Only directory prefixes within the longest rule can match.
+        if len(value) > 1024:
+            longest = max(map(len, self.rules))
+            if len(value) > longest:
+                prefix = value[:longest + 1].rpartition("/")[0]
+        while prefix:
+            if prefix in self.rules:
+                return self.rules[prefix].rstrip("/") + value[len(prefix):]
+            prefix = prefix.rpartition("/")[0]
+        return value
 
     def text(self, value: str) -> str:
-        # Longest matches win in one pass; replacements never get mapped a second time.
-        pattern = "|".join(re.escape(a.rstrip("/")) for a in sorted(self.rules, key=len, reverse=True))
-        return re.sub(r"(?:" + pattern + r")(?=/|$|[\s\"'<>])",
-                      lambda match: self.rules[match.group(0)].rstrip("/"), value)
+        if "/" not in value:
+            return value
+        # Project storage rules are added after the initial project paths are mapped.
+        # Compile once per rule set, not once per line of a memory file.
+        sources = tuple(self.rules)
+        if sources != self._sources:
+            names = "|".join(re.escape(a) for a in sorted(sources, key=len, reverse=True))
+            self._pattern = re.compile(
+                r"(?:(?<![\w/.-])|(?<=file://))(?:" + names + r")(?=/|$|[\s\"'<>,:;)\]}\x60，。；])")
+            self._sources = sources
+        return self._pattern.sub(lambda match: self.rules[match.group(0)].rstrip("/"), value)
 
-    def value(self, value):
+    def value(self, value, *, index=False):
         if isinstance(value, str):
-            return self.text(value)
+            if index:
+                return value
+            return self.path(value) if value.startswith("/") else self.text(value)
         if isinstance(value, list):
-            return [self.value(item) for item in value]
+            return [self.value(item, index=index) for item in value]
         if isinstance(value, dict):
-            return {self.text(key): self.value(item) for key, item in value.items()}
+            result = {}
+            for key, item in value.items():
+                destination = self.path(key)
+                if destination in result:
+                    raise SyncError("路径映射会合并不同的记录，请调整项目路径。")
+                if key.lower() in CONTENT_FIELDS:
+                    result[destination] = item
+                else:
+                    # In indexes, keep arbitrary user-authored strings verbatim.
+                    restricted = index and not key.lower().endswith(INDEX_PATH_SUFFIXES)
+                    result[destination] = self.value(item, index=restricted)
+            return result
         return value
+
+
+_JSON_SPACE = re.compile(r"[ \t\r\n]*")
+_DECODER = json.JSONDecoder()
+
+
+def _map_record(raw: bytes, mapping: PathMapping, metadata_only: bool) -> bytes:
+    """Patch only the relevant value spans so message bytes and line endings survive."""
+    if b"/" not in raw and b"\\u002" not in raw:
+        return raw
+    try:
+        # JSON delimiters are ASCII. A one-byte view lets the decoder return byte
+        # offsets without expanding a very large message to four bytes per character.
+        # Only keys and values being mapped need their actual UTF-8 text.
+        line = raw.decode("latin-1")
+        view = memoryview(raw)
+        pos = _JSON_SPACE.match(line, 3 if raw.startswith(codecs.BOM_UTF8) else 0).end()
+        if not line.startswith("{", pos):
+            return raw
+        pieces = []
+        start = 0
+        metadata_keys = set()
+        while True:
+            key_start = _JSON_SPACE.match(line, pos + 1).end()
+            key, key_end = _DECODER.raw_decode(line, key_start)
+            pos = _JSON_SPACE.match(line, key_end).end()
+            if not isinstance(key, str) or not line.startswith(":", pos):
+                return raw
+            if metadata_only:
+                if not key.isascii():
+                    key = json.loads(raw[key_start:key_end])
+                destination = mapping.path(key)
+                if destination in metadata_keys:
+                    raise SyncError("路径映射会合并不同的记录，请调整项目路径。")
+                metadata_keys.add(destination)
+                if destination != key:
+                    pieces.extend((view[start:key_start], json.dumps(destination).encode("ascii")))
+                    start = key_end
+            value_start = _JSON_SPACE.match(line, pos + 1).end()
+            value, pos = _DECODER.raw_decode(line, value_start)
+            if key in PATH_FIELDS and isinstance(value, str):
+                if not value.isascii():
+                    value = json.loads(raw[value_start:pos])
+                mapped = mapping.path(value)
+            elif metadata_only and key.lower() not in CONTENT_FIELDS:
+                value = json.loads(raw[value_start:pos])
+                mapped = mapping.value(value)
+            else:
+                mapped = value
+            if mapped is not value and mapped != value:
+                pieces.extend((view[start:value_start], json.dumps(mapped, separators=(",", ":")).encode("ascii")))
+                start = pos
+            del value, mapped
+            pos = _JSON_SPACE.match(line, pos).end()
+            if line.startswith("}", pos):
+                if not pieces or _JSON_SPACE.match(line, pos + 1).end() != len(line):
+                    return raw
+                if not raw.isascii():
+                    # Preserve malformed auxiliary records verbatim.
+                    decoder = codecs.getincrementaldecoder("utf-8")()
+                    for offset in range(0, len(raw), 256 * 1024):
+                        decoder.decode(view[offset:offset + 256 * 1024])
+                    decoder.decode(b"", final=True)
+                pieces.append(view[start:])
+                return b"".join(pieces)
+            if not line.startswith(",", pos):
+                return raw
+    except (ValueError, RecursionError):
+        # Auxiliary JSONL files may also contain plain text records.
+        return raw
+
+
+def _map_lines(source: Path, target: Path, mapping: PathMapping, metadata_only: bool) -> None:
+    with source.open("rb") as reader, target.open("wb") as writer:
+        for line in iter(lambda: reader.readline(MAX_TRANSCRIPT_LINE_BYTES + 1), b""):
+            if len(line) > MAX_TRANSCRIPT_LINE_BYTES:
+                # Primary records were checked at import. An oversized auxiliary
+                # line may be an opaque artifact; copy its remainder in chunks.
+                writer.write(line)
+                while line and not line.endswith(b"\n"):
+                    line = reader.readline(1024 ** 2)
+                    writer.write(line)
+            elif source.suffix == ".md":
+                if b"\x00" in line:
+                    raise UnicodeError
+                writer.write(mapping.text(line.decode("utf-8")).encode("utf-8"))
+            else:
+                mapped = _map_record(line, mapping, metadata_only)
+                if len(mapped) > MAX_TRANSCRIPT_LINE_BYTES:
+                    raise SyncError("路径映射后的单条记录超过 32 MiB，请缩短目标路径。")
+                writer.write(mapped)
 
 
 def materialize_file(source: Path, target: Path, mapping: PathMapping, *, index: bool = False,
                      metadata_only: bool = False) -> None:
+    size = _signature(source)[0]
+    if target.is_symlink() or (target.exists() and target.samefile(source)):
+        raise SyncError("迁移文件的目标位置无效。")
     target.parent.mkdir(parents=True, exist_ok=True)
-    if source.suffix == ".jsonl":
-        with source.open("rb") as reader, target.open("wb") as writer:
-            for line in reader:
-                try:
-                    data = json.loads(line)
-                    if not isinstance(data, dict):
-                        raise ValueError()
-                    mapped = mapping.value(data) if metadata_only else dict(data)
-                    for key in PATH_FIELDS.intersection(data):
-                        mapped[key] = mapping.value(data[key])
-                    if mapped != data:
-                        line = (json.dumps(mapped, ensure_ascii=True) + "\n").encode()
-                except (ValueError, UnicodeDecodeError):
-                    pass
-                writer.write(line)
-    elif source.suffix == ".json":
+    if source.suffix in {".jsonl", ".md"}:
         try:
-            data = json.loads(source.read_text())
-        except (ValueError, UnicodeDecodeError):
+            _map_lines(source, target, mapping, metadata_only)
+        except UnicodeError:
+            # Some attachments have text extensions yet contain binary bytes.
+            shutil.copyfile(source, target)
+    elif source.suffix == ".json" and (index or size <= MAX_INDEX_BYTES):
+        if size > MAX_INDEX_BYTES:
+            raise SyncError("单个会话索引超过 32 MiB，无法导入。")
+        try:
+            data = json.loads(source.read_text(encoding="utf-8-sig"))
+            if index:
+                if not isinstance(data, dict) or not data:
+                    raise ValueError()
+                for key in ("bridgeSessionIds", "remoteMcpServersConfig"):
+                    if key in data:
+                        data[key] = []
+            mapped = mapping.value(data, index=index)
+        except (ValueError, RecursionError) as exc:
+            if index:
+                raise SyncError("迁移包包含无效的会话索引。") from exc
             shutil.copyfile(source, target)
         else:
-            mapped = mapping.value(data)
-            if index:
-                for key in ("bridgeSessionIds", "remoteMcpServersConfig"):
-                    if key in mapped:
-                        mapped[key] = []
-            target.write_text(json.dumps(mapped, ensure_ascii=True, indent=2) + "\n")
-    elif source.suffix == ".md":
-        target.write_text(mapping.text(source.read_text()))
+            if not index and mapped == data:
+                shutil.copyfile(source, target)
+            else:
+                payload = (json.dumps(mapped, ensure_ascii=True, indent=2) + "\n").encode("utf-8")
+                if index and len(payload) > MAX_INDEX_BYTES:
+                    raise SyncError("路径映射后的会话索引超过 32 MiB。")
+                target.write_bytes(payload)
     else:
         shutil.copyfile(source, target)
     shutil.copystat(source, target)
