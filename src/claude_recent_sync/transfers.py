@@ -13,10 +13,10 @@ from typing import Any
 
 from .accounts import AccountCatalog, account_context, context_signature, default_selections, project_key
 from .bundles import GLOBAL_NAMES, MAX_MANIFEST_BYTES, PathMapping, materialize_file, private_dir, regular_files, validate_bundle
-from .cli import ProfileRef, SyncError, file_sha256, local_json_files, safe_load_json
+from .cli import ProfileRef, SyncError, file_sha256, index_hashes, local_json_files, safe_load_json
 from .workflow import (
     detailed_plan, iso_now, profile_summary, run_sync_workflow,
-    require_idle_branches, stale_resume_ids,
+    require_idle_branches, retained_issues, stale_resume_ids,
 )
 
 
@@ -188,13 +188,15 @@ class AccountTransfers:
         return root, data, mapping, project_paths, ref, scope
 
     def preview(self, source_key=None, target_key=None, source_profile=None, target_profile=None,
-                include_global=True, mappings=None):
+                include_global=True, mappings=None, mode="mirror"):
+        if mode not in ("mirror", "merge"):
+            raise SyncError("请选择合并或镜像模式。")
         rows = self.accounts()
         source_default, target_default = default_selections(self.catalog)
         source_key = source_key or source_default
         target_key = target_key or target_default
         empty = {"sessions": [], "changed": False, "counts": dict.fromkeys(
-            ["all", "added", "updated", "deleted", "unchanged", "branchChanged"], 0)}
+            ["all", "added", "updated", "deleted", "unchanged", "branchChanged", "retained", "targetAhead"], 0)}
         if not source_key or not target_key:
             source_summary = target_summary = scope = None
             if source_key:
@@ -215,8 +217,9 @@ class AccountTransfers:
                 message = "请先在 Claude Desktop 登录并创建一次 Code 会话。"
             return {"accounts": rows, "source": source_summary, "target": target_summary, "plan": empty,
                     "planId": None, "context": scope, "blockers": [message], "generatedAt": iso_now(),
-                    "includeGlobal": include_global}
+                    "includeGlobal": include_global, "mode": mode}
         target_layout, target = self.catalog.resolve(target_key, target_profile)
+        before = index_hashes(target.session_dir)
         is_package = source_key.startswith("package:")
         paths = []
         if is_package:
@@ -224,11 +227,13 @@ class AccountTransfers:
             root, data, mapping, paths, source, scope = self._package_view(
                 source_key, target_layout, mappings or {}, include_global)
             source_layout = None
+            incoming = index_hashes(source.session_dir)
             fingerprint = file_sha256(root / "manifest.json")
             memory = self.memory_plan(target_layout, target, package=(root, data), mapping=mapping,
                                       paths=paths, include_global=include_global)
         else:
             source_layout, source = self.catalog.resolve(source_key, source_profile)
+            incoming = index_hashes(source.session_dir)
             source_summary = profile_summary(source_layout, source)
             scope = account_context(source_layout, source)
             scope.pop("projectRoots", None)
@@ -237,7 +242,13 @@ class AccountTransfers:
         source_summary.update(self.identity(source_key, rows))
         target_summary = profile_summary(target_layout, target)
         target_summary.update(self.identity(target_key, rows))
+        plan = detailed_plan(source, target, delete=mode == "mirror")
+        if index_hashes(target.session_dir) != before or index_hashes(source.session_dir) != incoming:
+            raise SyncError("比较过程中会话已改变，请刷新比较。")
         blockers = []
+        invalid = retained_issues(plan, target_summary["health"])
+        if invalid:
+            blockers.append(f"要保留的目标会话中有 {len(invalid)} 个索引或转录异常，请先检查目标工作区。")
         if source.session_dir.resolve() == target.session_dir.resolve():
             blockers.append("来源与目标相同。")
         if not source_summary["sessionCount"]:
@@ -249,9 +260,11 @@ class AccountTransfers:
             blockers.append("目标项目路径不存在，请先同步项目文件或调整路径。")
         plan_id = uuid.uuid4().hex
         params = {"source_key": source_key, "target_key": target_key, "source_profile": source.profile_id,
-                  "target_profile": target.profile_id, "include_global": include_global, "mappings": mappings or {}}
+                  "target_profile": target.profile_id, "include_global": include_global,
+                  "mappings": dict(mappings or {}), "mode": mode}
         with self.lock:
             self.plans[plan_id] = {"params": params, "fingerprint": fingerprint,
+                                   "incoming": incoming, "before": before,
                                    "targetFingerprint": hashlib.sha256(
                                        (context_signature(target_layout, target)
                                         + json.dumps(memory["files"], sort_keys=True)).encode()).hexdigest(),
@@ -259,7 +272,7 @@ class AccountTransfers:
             if len(self.plans) > 128:
                 self.plans.pop(next(iter(self.plans)))
         return {"accounts": rows, "source": source_summary, "target": target_summary,
-                "plan": detailed_plan(source, target), "planId": plan_id, "context": scope,
+                "plan": plan, "planId": plan_id, "context": scope, "mode": mode,
                 "projectMappings": paths, "missingPaths": missing_paths, "blockers": blockers,
                 "generatedAt": iso_now(), "includeGlobal": include_global, "memoryPlan": memory}
 
@@ -273,8 +286,9 @@ class AccountTransfers:
         params = frozen["params"]
         fresh = self.preview(**params)
         with self.lock:
-            current = self.plans.pop(fresh["planId"])
-        if (current["fingerprint"] != frozen["fingerprint"]
+            current = self.plans.pop(fresh["planId"], None)
+        if (not current or current["incoming"] != frozen["incoming"] or current["before"] != frozen["before"]
+                or current["fingerprint"] != frozen["fingerprint"]
                 or current["targetFingerprint"] != frozen["targetFingerprint"] or current["blockers"]):
             raise SyncError("账号数据自比较后已改变，请刷新差异再同步。")
         target_layout, target = self.catalog.resolve(params["target_key"], params["target_profile"])
@@ -285,9 +299,12 @@ class AccountTransfers:
             return result
         source_layout, source = self.catalog.resolve(params["source_key"], params["source_profile"])
         before_context = account_context(source_layout, source)
-        result = run_sync_workflow(target_layout, source, target, progress=progress, settle_delay=settle_delay)
+        result = run_sync_workflow(target_layout, source, target, progress=progress, settle_delay=settle_delay,
+                                   delete=params["mode"] == "mirror", expected_source=frozen["incoming"],
+                                   expected_target=frozen["before"])
         context = account_context(target_layout, target)
-        if context["memoryFileCount"] != before_context["memoryFileCount"] or context["missingTranscripts"]:
+        if (not set(before_context["projectRoots"]).issubset(context["projectRoots"])
+                or context["missingTranscripts"] or context.get("invalidTranscripts")):
             raise SyncError("目标会话与共享项目记忆的关联验证失败。")
         context.pop("projectRoots", None)
         result.update({"context": context, "sourceAccountKey": params["source_key"], "targetAccountKey": params["target_key"]})
@@ -308,7 +325,8 @@ class AccountTransfers:
         validate_bundle(root)
         emit("scan", "验证迁移包", "completed", f"{data['indexCount']} 个会话")
         key_map = {row["key"]: project_key(row["target"]) for row in paths}
-        initial = detailed_plan(source, target)
+        delete = params["mode"] == "mirror"
+        initial = detailed_plan(source, target, delete=delete)
         backup = private_dir(layout.backup_root / (time.strftime("%Y%m%dT%H%M%S") + "-import-" + uuid.uuid4().hex[:8]))
         stage = private_dir(self.state_dir / "staging" / uuid.uuid4().hex)
         mutations = []
@@ -382,7 +400,7 @@ class AccountTransfers:
                 target.session_dir.mkdir(parents=True, exist_ok=True)
                 expected = {p.name for p in local_json_files(source.session_dir)}
                 for p in local_json_files(target.session_dir):
-                    if p.name not in expected:
+                    if delete and p.name not in expected:
                         p.unlink()
                 for p in local_json_files(source.session_dir):
                     atomic_copy(p, target.session_dir / p.name)
@@ -395,7 +413,7 @@ class AccountTransfers:
                 emit("mirror", "写入上下文与记忆", "completed")
                 emit("settle", "延迟复查", "running", f"{settle_delay} 秒")
                 time.sleep(settle_delay)
-                final = detailed_plan(source, target)
+                final = detailed_plan(source, target, delete=delete)
                 context = account_context(layout, target)
                 for row in mutations:
                     dest = checked_destination(home, row["relative"])
@@ -403,7 +421,7 @@ class AccountTransfers:
                         row["sha256"] is not None and (not dest.is_file() or file_sha256(dest) != row["sha256"])
                     ):
                         raise SyncError("上下文或记忆在延迟复查时发生变化，同步已回滚。请结束正在运行的会话后重试。")
-                if final["changed"] or context["missingTranscripts"]:
+                if final["changed"] or context["missingTranscripts"] or context.get("invalidTranscripts"):
                     raise SyncError("Claude 再次改变了目标记录，同步已回滚。请退出 Claude 后重试。")
             except Exception:
                 restore_import(backup, layout, create_safety_backup=False)
@@ -411,7 +429,7 @@ class AccountTransfers:
             emit("settle", "延迟复查", "completed", "索引、转录与记忆验证通过")
             context.pop("projectRoots", None)
             return {"id": uuid.uuid4().hex, "operation": "sync", "status": "success",
-                    "completedAt": iso_now(), "counts": initial["counts"], "context": context,
+                    "completedAt": iso_now(), "counts": initial["counts"], "context": context, "mode": params["mode"],
                     "source": {"accountId": source.account_id, "profileId": source.profile_id},
                     "target": {"accountId": target.account_id, "profileId": target.profile_id},
                     "targetCountAfter": len(local_json_files(target.session_dir)), "backup": str(backup),

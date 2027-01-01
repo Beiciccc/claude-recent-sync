@@ -105,6 +105,26 @@ def session_field_changes(source: dict[str, Any] | None, target: dict[str, Any] 
     return [field for field in SESSION_COMPARE_FIELDS if source.get(field) != target.get(field)]
 
 
+def target_ahead(source: dict | None, target: dict | None) -> bool:
+    if not source or not target:
+        return False
+    for key in ("completedTurns", "lastActivityAt"):
+        left = source.get(key)
+        right = target.get(key)
+        if isinstance(right, (float, int)) and right > 0 and (
+                not isinstance(left, (float, int)) or right > left):
+            return True
+    return False
+
+
+def retained_issues(plan: dict, health: dict) -> set[str]:
+    affected = set(health.get("invalidIndexes", []))
+    for group in ("missingTranscripts", "invalidTranscripts"):
+        affected.update(row["index"] for row in health.get(group, []))
+    return {row["indexName"] for row in plan["sessions"]
+            if row["kind"] == "retained" and row["indexName"] in affected}
+
+
 def detailed_plan(source: ProfileRef, target: ProfileRef, *, delete: bool = True) -> dict[str, Any]:
     plan = compute_plan(source, target, delete=delete)
     source_files = {path.name: path for path in local_json_files(source.session_dir)}
@@ -123,6 +143,8 @@ def detailed_plan(source: ProfileRef, target: ProfileRef, *, delete: bool = True
             kind = "updated"
         elif name in deleted:
             kind = "deleted"
+        elif name not in source_files:
+            kind = "retained"
         else:
             kind = "unchanged"
         field_changes = session_field_changes(source_data, target_data)
@@ -140,6 +162,7 @@ def detailed_plan(source: ProfileRef, target: ProfileRef, *, delete: bool = True
                 "kind": kind,
                 "fieldChanges": field_changes,
                 "branchChanged": "cliSessionId" in field_changes,
+                "targetAhead": kind == "updated" and target_ahead(source_data, target_data),
                 "source": source_data,
                 "target": target_data,
                 "sortActivity": max(activity_values, default=0),
@@ -154,6 +177,8 @@ def detailed_plan(source: ProfileRef, target: ProfileRef, *, delete: bool = True
         "deleted": len(plan.deleted),
         "unchanged": sum(item["kind"] == "unchanged" for item in sessions),
         "branchChanged": sum(item["branchChanged"] for item in sessions),
+        "targetAhead": sum(item["targetAhead"] for item in sessions),
+        "retained": sum(item["kind"] == "retained" for item in sessions),
     }
     return plan_to_dict(plan) | {"sessions": sessions, "counts": counts}
 
@@ -318,6 +343,10 @@ def run_sync_workflow(
     *,
     progress: ProgressCallback | None = None,
     settle_delay: float = 5.0,
+    delete: bool = True,
+    automatic: bool = False,
+    expected_source: dict[str, str] | None = None,
+    expected_target: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     def emit(step_id: str, label: str, state: str, detail: str | None = None) -> None:
         if progress:
@@ -328,47 +357,56 @@ def run_sync_workflow(
 
     started_at = iso_now()
     emit("scan", "扫描会话索引", "running", None)
+    if expected_source is None:
+        expected_source = index_hashes(source.session_dir)
+    if expected_target is None:
+        expected_target = index_hashes(target.session_dir)
     source_health = doctor_profile(layout, source)
     if not source_health["ok"]:
         raise SyncError(health_error("来源", source_health))
     if not source_health["indexCount"]:
         raise SyncError("来源工作区没有会话，已停止同步。")
-    initial_detail = detailed_plan(source, target)
-    initial_plan = compute_plan(source, target)
+    initial_detail = detailed_plan(source, target, delete=delete)
+    initial_plan = compute_plan(source, target, delete=delete)
+    if not delete and retained_issues(initial_detail, doctor_profile(layout, target)):
+        raise SyncError("要保留的目标会话存在异常。请先检查目标工作区的索引和转录。")
+    if automatic and initial_detail["counts"]["targetAhead"]:
+        raise SyncError("目标已有更新的会话进度，已暂停本次自动同步。请在账号同步页手动核对。")
     emit("scan", "扫描会话索引", "completed", f"发现 {initial_plan.source_count} 个会话")
 
     emit("conflicts", "检查运行中的会话分支", "running", None)
     require_idle_branches(target, stale_resume_ids(initial_detail))
     emit("conflicts", "检查运行中的会话分支", "completed", "没有需要关闭的旧分支")
 
-    emit("mirror", "备份并镜像", "running", None)
+    def verify_target() -> None:
+        emit("validate", "检查会话关联", "running", None)
+        target_health = doctor_profile(layout, target)
+        if not target_health["ok"]:
+            raise SyncError(health_error("目标", target_health))
+        if compute_plan(source, target, delete=delete).changed:
+            raise SyncError("写入后会话列表已变化，请刷新比较。")
+        emit("validate", "检查会话关联", "completed", "会话索引与转录关联有效")
+
+    action = "备份并镜像" if delete else "备份并合并"
+    emit("mirror", action, "running", None)
     if initial_plan.changed:
         mirror_result = mirror_sessions(
-            layout,
-            source,
-            target,
-            dry_run=False,
-            delete=True,
-            allow_empty_source=False,
+            layout, source, target, dry_run=False, delete=delete, allow_empty_source=False,
+            expected_source=expected_source, expected_target=expected_target, verify_target=verify_target,
         )
     else:
+        if index_hashes(source.session_dir) != expected_source or index_hashes(target.session_dir) != expected_target:
+            raise SyncError("来源或目标会话已改变，请刷新后重试。")
         mirror_result = no_op_mirror_result(initial_plan)
-    emit("mirror", "备份并镜像", "completed", f"目标已有 {mirror_result['targetCountAfter']} 个会话")
-
-    emit("validate", "检查会话关联", "running", None)
-    target_health = doctor_profile(layout, target)
-    if not target_health["ok"]:
-        raise SyncError(health_error("目标", target_health))
-    if compute_plan(source, target).changed:
-        raise SyncError("写入后会话列表已变化，请刷新比较。")
-    emit("validate", "检查会话关联", "completed", "会话索引与转录关联有效")
+        verify_target()
+    emit("mirror", action, "completed", f"目标已有 {mirror_result['targetCountAfter']} 个会话")
 
     # A delayed check must never turn a no-op into a write or reapply an old
     # decision to a newly created session. Only a new preview can authorize that.
     emit("settle", "等待 Claude Desktop 稳定", "running", f"{settle_delay:g} 秒后只读复查")
     if settle_delay > 0:
         time.sleep(settle_delay)
-    final_plan = detailed_plan(source, target)
+    final_plan = detailed_plan(source, target, delete=delete)
     exact_same = not final_plan["changed"]
     semantic_same = semantic_plan_same(final_plan)
     final_health = doctor_profile(layout, target)
@@ -399,6 +437,7 @@ def run_sync_workflow(
             "label": target.label,
         },
         "counts": initial_detail["counts"],
+        "mode": "mirror" if delete else "merge",
         "sourceCount": initial_plan.source_count,
         "targetCountBefore": initial_plan.target_count,
         "targetCountAfter": len(local_json_files(target.session_dir)),

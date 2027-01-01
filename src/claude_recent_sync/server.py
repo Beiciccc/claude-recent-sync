@@ -366,6 +366,7 @@ class AppContext:
             target_profile=target_profile,
             include_global=first_query_value(query, "includeGlobal", "true") == "true",
             mappings=mappings,
+            mode=first_query_value(query, "mode", "mirror"),
         )
         return snapshot | {
             "csrfToken": self.csrf_token,
