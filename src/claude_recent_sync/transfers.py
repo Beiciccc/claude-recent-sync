@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from .accounts import AccountCatalog, account_context, context_signature, default_selections, project_key
-from .bundles import GLOBAL_NAMES, PathMapping, materialize_file, private_dir, regular_files, validate_bundle
+from .bundles import GLOBAL_NAMES, MAX_MANIFEST_BYTES, PathMapping, materialize_file, private_dir, regular_files, validate_bundle
 from .cli import ProfileRef, SyncError, file_sha256, local_json_files, safe_load_json
 from .workflow import (
     detailed_plan, iso_now, profile_summary, run_sync_workflow,
@@ -56,7 +56,7 @@ class AccountTransfers:
             try:
                 if (root.name.startswith(".") or root.is_symlink() or not root.is_dir()
                         or manifest.is_symlink() or not manifest.is_file()
-                        or manifest.stat().st_size > 64 * 1024 ** 2):
+                        or manifest.stat().st_size > MAX_MANIFEST_BYTES):
                     continue
                 data = safe_load_json(manifest)
             except (OSError, UnicodeError, ValueError, RecursionError):
