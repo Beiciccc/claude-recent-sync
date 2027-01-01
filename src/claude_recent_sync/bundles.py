@@ -1,15 +1,20 @@
 from __future__ import annotations
 
+import gzip
 import hashlib
 import hmac
+import io
 import json
+import os
 import secrets
 import shutil
+import stat
 import struct
 import subprocess
 import tarfile
 import tempfile
 import uuid
+import zlib
 from functools import lru_cache
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -21,6 +26,8 @@ from .workflow import iso_now
 MAGIC = b"CRSYNC1\n"
 ITERATIONS = 200_000
 MAX_BYTES = 32 * 1024 ** 3
+MAX_MANIFEST_BYTES = 64 * 1024 ** 2
+MAX_MEMBERS = 200_000  # Includes manifest.json.
 GLOBAL_NAMES = {"CLAUDE.md", "rules", "commands", "agents", "skills", "codex-context"}
 PATH_FIELDS = {"cwd", "originCwd", "projectPath", "fullPath", "worktreePath", "originalCwd", "transcriptPath"}
 
@@ -132,10 +139,33 @@ def valid_payload_path(value: str) -> PurePosixPath:
 
 
 def regular_files(root: Path):
+    if root.is_symlink():
+        return
+    resolved = root.resolve()
     for path in sorted(root.rglob("*")):
         if (path.is_file() and not path.is_symlink() and path.name != ".DS_Store"
-                and "__pycache__" not in path.parts and root.resolve() in path.resolve().parents):
+                and "__pycache__" not in path.parts and resolved in path.resolve().parents):
             yield path
+
+
+def _signature(path: Path) -> tuple[int, ...]:
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode):
+        raise SyncError("来源包含链接或非普通文件，无法导出。")
+    return info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_dev, info.st_ino
+
+
+class _DigestReader:
+    """Hash exactly the bytes written to tar, without a second disk read."""
+
+    def __init__(self, stream):
+        self.stream = stream
+        self.digest = hashlib.sha256()
+
+    def read(self, size):
+        block = self.stream.read(size)
+        self.digest.update(block)
+        return block
 
 
 def export_bundle(layout: ClaudeLayout, ref: ProfileRef, output: Path, password: str,
@@ -143,11 +173,14 @@ def export_bundle(layout: ClaudeLayout, ref: ProfileRef, output: Path, password:
     check_password(password)
     if progress:
         progress("scan", "关联会话分支与记忆", "running", None)
-    context = account_context(layout, ref)
-    if context["missingTranscripts"] or not local_json_files(ref.session_dir):
-        raise SyncError("来源为空或缺失完整对话记录，无法导出。")
-    private_dir(output.parent)
+    if output.exists() or output.is_symlink():
+        raise SyncError("迁移包文件已存在，请选择新的文件名。")
     indexes = local_json_files(ref.session_dir)
+    signatures = {p: _signature(p) for p in indexes}
+    context = account_context(layout, ref)
+    if context["missingTranscripts"] or context.get("invalidTranscripts") or not indexes:
+        raise SyncError("来源为空，或对话记录缺失或无效，无法导出。")
+    output.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     roots = [Path(root) for root in context["projectRoots"]]
     transcript_index = layout.build_transcript_index()
     cwd_by_root: dict[str, str] = {}
@@ -227,24 +260,32 @@ def export_bundle(layout: ClaudeLayout, ref: ProfileRef, output: Path, password:
             elif root.is_dir():
                 inputs.extend((p, "global/" + name + "/" + p.relative_to(root).as_posix())
                               for p in regular_files(root))
-    signatures = {p: (p.stat().st_size, p.stat().st_mtime_ns) for p, _ in inputs}
+    if len(inputs) >= MAX_MEMBERS:
+        raise SyncError("账号文件过多，超出迁移包文件数上限。")
+    for path, _ in inputs:
+        if path not in signatures:
+            signatures[path] = _signature(path)
     context["projectCount"] = len(roots)
     context["memoryFileCount"] = sum(name.startswith("projects/") and "/memory/" in name for _, name in inputs)
     context["transcriptFileCount"] = sum(name.startswith("projects/") and name.endswith(".jsonl") for _, name in inputs)
     if progress:
         progress("scan", "关联会话分支与记忆", "completed", f"{len(indexes)} 个会话")
-    total = sum(size for size, _ in signatures.values())
+    total = sum(signatures[path][0] for path, _ in inputs)
     if total > MAX_BYTES:
         raise SyncError("账号数据超过当前 32 GiB 迁移包上限。")
     records = []
-    with tempfile.TemporaryDirectory(dir=output.parent) as folder:
+    with tempfile.TemporaryDirectory(dir=output.parent, prefix=".crsync-export-") as folder:
         archive = Path(folder) / "account.tar.gz"
-        with tarfile.open(archive, "w:gz") as tar:
+        with tarfile.open(archive, "w:gz", compresslevel=6, copybufsize=1024 ** 2) as tar:
             for number, (path, name) in enumerate(inputs, 1):
                 valid_payload_path(name)
-                digest = file_sha256(path)
-                tar.add(path, arcname=name, recursive=False)
-                records.append({"path": name, "size": path.stat().st_size, "sha256": digest})
+                # Materialize hard-linked files independently. Import accepts regular files only.
+                info = tarfile.TarInfo(name)
+                info.size, info.mode = signatures[path][0], 0o600
+                with path.open("rb") as stream:
+                    reader = _DigestReader(stream)
+                    tar.addfile(info, reader)
+                records.append({"path": name, "size": info.size, "sha256": reader.digest.hexdigest()})
                 if progress and (number == 1 or number % 250 == 0):
                     progress("package", "打包账号上下文", "running", f"{number} / {len(inputs)}")
             manifest = {"format": 1, "createdAt": iso_now(), "sourceHome": str(layout.projects_dir.parent.parent),
@@ -252,18 +293,29 @@ def export_bundle(layout: ClaudeLayout, ref: ProfileRef, output: Path, password:
                         "deployment": layout.claude_dir.name, "indexCount": len(indexes),
                         "roots": [{"key": root.name, "cwd": cwd_by_root[root.name]} for root in roots],
                         "context": context, "includeGlobal": include_global, "files": records}
-            manifest_path = Path(folder) / "manifest.json"
-            manifest_path.write_text(json.dumps(manifest, ensure_ascii=True))
-            tar.add(manifest_path, arcname="manifest.json", recursive=False)
+            payload = json.dumps(manifest, ensure_ascii=True).encode()
+            if len(payload) > MAX_MANIFEST_BYTES or total + len(payload) > MAX_BYTES:
+                raise SyncError("迁移清单或账号数据超出迁移包上限。")
+            info = tarfile.TarInfo("manifest.json")
+            info.size, info.mode = len(payload), 0o600
+            tar.addfile(info, io.BytesIO(payload))
         if {p.name for p in local_json_files(ref.session_dir)} != {p.name for p in indexes}:
             raise SyncError("来源会话列表在打包期间改变，请重试。")
         for path, signature in signatures.items():
-            if not path.exists() or (path.stat().st_size, path.stat().st_mtime_ns) != signature:
+            if not path.exists() or _signature(path) != signature:
                 raise SyncError("来源记录在打包期间改变，请等待会话结束后重试。")
         if progress:
             progress("package", "打包账号上下文", "completed", f"{len(inputs)} 个文件")
             progress("encrypt", "加密迁移包", "running", None)
-        encrypt(archive, output, password)
+        # Publish only a completed package, without replacing an existing export.
+        staged = Path(folder) / "export.crsync"
+        encrypt(archive, staged, password)
+        if staged.stat().st_size > MAX_BYTES:
+            raise SyncError("加密后的迁移包超过 32 GiB，无法导入。")
+        try:
+            os.link(staged, output)
+        except FileExistsError as exc:
+            raise SyncError("迁移包文件已存在，请选择新的文件名。") from exc
     return {"id": str(uuid.uuid4()), "operation": "export", "status": "success",
             "completedAt": iso_now(), "packagePath": str(output), "size": output.stat().st_size,
             "source": {"accountId": ref.account_id, "profileId": ref.profile_id, "email": account_email,
@@ -272,43 +324,53 @@ def export_bundle(layout: ClaudeLayout, ref: ProfileRef, output: Path, password:
 
 
 def open_bundle(encrypted: Path, destination: Path, password: str, progress=None) -> dict[str, Any]:
-    if destination.exists():
+    if destination.exists() or destination.is_symlink():
         raise SyncError("迁移包导入目录已存在。")
-    private_dir(destination)
+    destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    # Account discovery scans imports/*/manifest.json concurrently. Keep the working
+    # copy one level deeper until all files, including the manifest, have been checked.
+    with tempfile.TemporaryDirectory(dir=destination.parent, prefix=".crsync-import-") as temp:
+        archive = Path(temp) / "archive.tar.gz"
+        decrypt(encrypted, archive, password)
+        staged = private_dir(Path(temp) / "payload")
+        _extract_archive(archive, staged)
+        archive.unlink()
+        data = validate_bundle(staged)
+        if progress:
+            progress("package", "校验账号迁移包", "completed", f"{len(data['files'])} 个文件")
+        if destination.exists() or destination.is_symlink():
+            raise SyncError("迁移包导入目录已存在。")
+        staged.rename(destination)
+        return data
+
+
+def _extract_archive(archive: Path, destination: Path) -> None:
+    seen: set[str] = set()
+    total = 0
     try:
-        with tempfile.TemporaryDirectory(dir=destination.parent) as temp:
-            archive = Path(temp) / "archive.tar.gz"
-            decrypt(encrypted, archive, password)
-            seen: set[str] = set()
-            total = 0
-            with tarfile.open(archive, "r:gz") as tar:
-                for member in tar:
-                    if (not member.isfile() or member.name in seen or member.size < 0
-                            or len(seen) >= 200_000):
-                        raise SyncError("迁移包包含重复文件或非普通文件。")
-                    seen.add(member.name)
-                    if member.name != "manifest.json":
-                        valid_payload_path(member.name)
-                    elif member.size > 64 * 1024 ** 2:
-                        raise SyncError("迁移清单过大。")
-                    total += member.size
-                    if total > MAX_BYTES or member.size + 64 * 1024 ** 2 > shutil.disk_usage(destination).free:
-                        raise SyncError("迁移包过大或磁盘空间不足。")
-                    path = destination / member.name
-                    path.parent.mkdir(parents=True, exist_ok=True)
-                    stream = tar.extractfile(member)
-                    if stream is None:
-                        raise SyncError("迁移包文件无法读取。")
-                    with stream, path.open("xb") as output:
-                        shutil.copyfileobj(stream, output)
-                    path.chmod(0o600)
-            data = validate_bundle(destination)
-            if progress:
-                progress("package", "校验账号迁移包", "completed", f"{len(data['files'])} 个文件")
-            return data
-    except Exception:
-        shutil.rmtree(destination)
-        raise
+        with tarfile.open(archive, "r:gz") as tar:
+            for member in tar:
+                if (not member.isfile() or member.name in seen or member.size < 0
+                        or len(seen) >= MAX_MEMBERS):
+                    raise SyncError("迁移包包含重复文件、非普通文件或文件数量超限。")
+                seen.add(member.name)
+                if member.name != "manifest.json":
+                    valid_payload_path(member.name)
+                elif member.size > MAX_MANIFEST_BYTES:
+                    raise SyncError("迁移清单过大。")
+                total += member.size
+                if total > MAX_BYTES or member.size + 64 * 1024 ** 2 > shutil.disk_usage(destination).free:
+                    raise SyncError("迁移包过大或磁盘空间不足。")
+                path = destination / member.name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                stream = tar.extractfile(member)
+                if stream is None:
+                    raise SyncError("迁移包文件无法读取。")
+                with stream, path.open("xb") as output:
+                    shutil.copyfileobj(stream, output, length=1024 ** 2)
+                path.chmod(0o600)
+    except (tarfile.TarError, gzip.BadGzipFile, zlib.error, EOFError, FileExistsError, NotADirectoryError) as exc:
+        raise SyncError("迁移包文件不完整或路径冲突，请重新导出。") from exc
 
 
 def validate_bundle(root: Path) -> dict[str, Any]:
