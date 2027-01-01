@@ -5,13 +5,14 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from test_accounts import Fixture, write
 from claude_recent_sync import bundles
 from claude_recent_sync.accounts import project_key
 from claude_recent_sync.cli import SyncError, file_sha256
-from claude_recent_sync.transfers import AccountTransfers
+from claude_recent_sync.transfers import AccountTransfers, restore_import
 
 
 PASSWORD = "fixture-only-passphrase"
@@ -94,6 +95,57 @@ class BundleIntegrityTests(unittest.TestCase):
                 self.export()
             self.assertFalse(self.bundle.exists())
 
+    def test_new_context_files_during_packaging_invalidate_the_snapshot(self):
+        f = self.fixture
+        for added in (f.memory / "nested/extra.md", f.memory.parent / "source-session/results/attachment",
+                      f.home / ".claude/file-history/source-session/version", f.home / ".claude/rules/new.md"):
+            def append_after_scan(key, label, status, detail, path=added):
+                if (key, status) == ("scan", "completed"):
+                    write(path, "a new file")
+
+            with self.subTest(file=added.name), self.assertRaisesRegex(SyncError, "打包期间改变"):
+                self.export(progress=append_after_scan)
+            self.assertEqual(list(self.bundle.parent.iterdir()), [])
+
+    def test_unselected_new_files_do_not_prevent_export(self):
+        def append_after_scan(key, label, status, detail):
+            if (key, status) == ("scan", "completed"):
+                write(self.fixture.memory / ".DS_Store", "finder")
+                write(self.fixture.memory.parent / "old-session/extra.md", "another session")
+                write(self.fixture.home / ".claude/rules/private.md", "not selected")
+
+        data = self.round_trip(progress=append_after_scan, include_global=False)
+        self.assertEqual(data["context"]["memoryFileCount"], 1)
+        self.assertFalse(any(row["path"].endswith((".DS_Store", "extra.md", "private.md")) for row in data["files"]))
+
+    def test_linked_project_memory_cannot_silently_become_an_empty_mirror(self):
+        memory = self.fixture.memory
+        link = memory / "linked.md"
+        link.symlink_to(memory / "MEMORY.md")
+        with self.assertRaisesRegex(SyncError, "项目记忆含有链接"):
+            self.export()
+        link.unlink()
+        original = memory.rename(self.root / "linked-directory")
+        memory.symlink_to(original, target_is_directory=True)
+        with self.assertRaisesRegex(SyncError, "项目记忆含有链接"):
+            self.export()
+        self.assertTrue((original / "MEMORY.md").is_file())
+        self.assertFalse(self.bundle.exists())
+
+    def test_temporary_space_is_checked_before_starting_large_writes(self):
+        low_space = SimpleNamespace(free=64 * 1024 ** 2)
+        with patch.object(bundles.shutil, "disk_usage", return_value=low_space), patch.object(bundles, "encrypt") as run:
+            with self.assertRaisesRegex(SyncError, "空间不足"):
+                self.export()
+            run.assert_not_called()
+        self.assertEqual(list(self.bundle.parent.iterdir()), [])
+        self.export()
+        with patch.object(bundles.shutil, "disk_usage", return_value=low_space), patch.object(bundles, "decrypt") as run:
+            with self.assertRaisesRegex(SyncError, "空间不足"):
+                bundles.open_bundle(self.bundle, self.destination, PASSWORD)
+            run.assert_not_called()
+        self.assertEqual(list(self.destination.parent.iterdir()), [])
+
     def test_hardlinked_binary_artifacts_round_trip_as_independent_files(self):
         source = self.fixture.memory / "one.bin"
         contents = bytes(range(256)) * 5000
@@ -126,6 +178,39 @@ class BundleIntegrityTests(unittest.TestCase):
         self.assertEqual(data["context"]["memoryFileCount"], 2)
         self.assertEqual(data["context"]["memoryBytes"], note.stat().st_size + (f.memory / "MEMORY.md").stat().st_size)
         self.assertFalse(data["context"]["globalMemoryPresent"])
+
+    def test_cross_home_merge_and_restore_preserve_history_and_raw_message_bodies(self):
+        source = self.fixture
+        target = Fixture(self.root / "目标 用户")
+        checkpoint = "file-history/source-session/old.md"
+        attachment = "source-session/artifacts/record.json"
+        body = ('{"cwd":"' + str(source.project) + '"}\r\n').encode()
+        write(source.home / ".claude" / checkpoint, body.decode())
+        write(source.memory.parent / attachment, body.decode())
+        note = "项目 记忆.md"
+        write(source.memory / note, f"项目资料 {source.project}\r\n")
+        message = json.dumps({"content": "保留上下文 🧭", "cwd": str(source.project)}, ensure_ascii=False).encode()
+        raw = b'\xef\xbb\xbf{"cwd":' + json.dumps(str(source.project)).encode() + b', "message":' + message + b'}\r\n'
+        (source.memory.parent / "source-session.jsonl").write_bytes(raw)
+        original = {path: file_sha256(path) for home in (source.home, target.home)
+                    for path in home.rglob("*") if path.is_file()}
+
+        self.round_trip()
+        service = AccountTransfers(target.layout, self.root / "state")
+        preview = service.preview("package:snapshot", "Claude/account-b", mode="merge")
+        self.assertFalse(preview["blockers"])
+        result = service.run(preview["planId"], settle_delay=0)
+        received = (target.memory.parent / "source-session.jsonl").read_bytes()
+        self.assertEqual(json.loads(received)["cwd"], str(target.project))
+        self.assertTrue(received.endswith(b', "message":' + message + b'}\r\n'))
+        self.assertEqual((target.memory / note).read_bytes(), f"项目资料 {target.project}\r\n".encode())
+        self.assertEqual((target.home / ".claude" / checkpoint).read_bytes(), body)
+        self.assertEqual((target.memory.parent / attachment).read_bytes(), body)
+
+        restore_import(Path(result["backup"]), target.layout)
+        for path in (target.memory / note, target.memory.parent / attachment, target.home / ".claude" / checkpoint):
+            self.assertFalse(path.exists())
+        self.assertEqual({path: file_sha256(path) for path in original}, original)
 
     def test_linked_branch_uses_its_own_project_and_cycles_terminate(self):
         f = self.fixture

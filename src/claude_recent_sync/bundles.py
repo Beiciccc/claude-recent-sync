@@ -18,13 +18,15 @@ import tempfile
 import uuid
 import zlib
 from collections import defaultdict, deque
+from contextlib import contextmanager
 from functools import lru_cache
+from itertools import zip_longest
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, NamedTuple
 
 from .accounts import account_context, project_key
 from .cli import (
-    MAX_TRANSCRIPT_LINE_BYTES, ClaudeLayout, ProfileRef, SyncError, file_sha256,
+    MAX_TRANSCRIPT_LINE_BYTES, ClaudeLayout, ProfileRef, SyncError, file_sha256, file_stamp,
     inspect_transcript, local_json_files, read_session_index, valid_component,
 )
 from .workflow import iso_now
@@ -148,21 +150,70 @@ def valid_payload_path(value: str) -> PurePosixPath:
     raise SyncError("迁移包包含未允许的文件。")
 
 
-def regular_files(root: Path):
-    if root.is_symlink():
+def regular_files(root: Path, *, mirror: Path | None = None):
+    if root.is_symlink() or not root.is_dir():
         return
-    resolved = root.resolve()
-    for path in sorted(root.rglob("*")):
-        if (path.is_file() and not path.is_symlink() and path.name != ".DS_Store"
-                and "__pycache__" not in path.parts and resolved in path.resolve().parents):
-            yield path
+
+    def visit(directory):
+        with os.scandir(directory) as entries:
+            for entry in sorted(entries, key=lambda item: item.name):
+                if entry.name in {".DS_Store", "__pycache__"}:
+                    continue
+                path = Path(entry.path)
+                if entry.is_dir(follow_symlinks=False):
+                    yield from visit(path)
+                elif entry.is_file(follow_symlinks=False) and path != mirror:
+                    yield path
+                elif mirror is not None and (path == mirror or mirror in path.parents):
+                    # Imported project memory is mirrored. Omitting a linked file
+                    # here would incorrectly mark a target memory for deletion.
+                    raise SyncError("项目记忆含有链接或特殊文件，无法完整迁移。请检查记忆目录后重试。")
+
+    try:
+        yield from visit(root)
+    except OSError as exc:
+        raise SyncError("无法完整读取来源目录，请检查访问权限后重试。") from exc
 
 
-def _signature(path: Path) -> tuple[int, ...]:
-    info = path.lstat()
+class _SourceVersion(NamedTuple):
+    size: int
+    stamp: tuple[int, ...]
+
+
+def _signature(path: Path) -> _SourceVersion:
+    try:
+        info = path.lstat()
+    except OSError as exc:
+        raise SyncError("来源文件无法读取，请刷新后重试。") from exc
+
     if not stat.S_ISREG(info.st_mode):
         raise SyncError("来源包含链接或非普通文件，无法迁移。")
-    return info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_dev, info.st_ino
+    return _SourceVersion(info.st_size, file_stamp(info))
+
+
+@contextmanager
+def _source_stream(path: Path, version: _SourceVersion):
+    def opener(name, flags):
+        return os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
+
+    try:
+        stream = open(path, "rb", opener=opener)
+    except OSError as exc:
+        raise SyncError("来源文件在打包期间改变，请刷新后重试。") from exc
+    with stream:
+        if file_stamp(os.fstat(stream.fileno())) != version.stamp:
+            raise SyncError("来源文件在打包期间改变，请刷新后重试。")
+        yield stream
+
+
+def _check_space(directory: Path, size: int) -> int:
+    free = shutil.disk_usage(directory).free
+    mib = 1024 ** 2
+    available = free - 64 * mib
+    if size > available:
+        needed = (size + mib - 1) // mib + 64
+        raise SyncError(f"迁移临时空间不足。此步骤至少需要 {needed} MiB，当前剩余 {free // mib} MiB。")
+    return available
 
 
 def _absolute(value) -> bool:
@@ -184,6 +235,8 @@ class _DigestReader:
 
     def read(self, size):
         block = self.stream.read(size)
+        if len(block) != size:
+            raise SyncError("来源文件在打包期间改变，请刷新后重试。")
         self.digest.update(block)
         return block
 
@@ -239,7 +292,7 @@ def _linked_transcripts(layout, indexes, signatures):
         key = relative.parts[0]
         # Older CLI versions stored subagent files at the project root. Follow
         # those links once even when the transcript graph contains cycles.
-        with path.open("rb") as stream:
+        with _source_stream(path, signatures[path]) as stream:
             for line in iter(lambda: stream.readline(MAX_TRANSCRIPT_LINE_BYTES + 1), b""):
                 if len(line) > MAX_TRANSCRIPT_LINE_BYTES:
                     raise SyncError("关联转录中的单条记录超过 32 MiB，无法导出。")
@@ -260,7 +313,41 @@ def _linked_transcripts(layout, indexes, signatures):
                     if isinstance(agent, str):
                         reference(agent if agent.startswith("agent-") else "agent-" + agent, linked[sid])
         cwd_by_root.setdefault(key, linked[sid])
-    return selected, linked, cwd_by_root
+    return selected, cwd_by_root
+
+
+def _bundle_inputs(layout, indexes, roots, selected, include_global):
+    for path in indexes:
+        yield path, "indexes/" + path.name
+
+    selected_ids = defaultdict(set)
+    for path in selected:
+        selected_ids[path.relative_to(layout.projects_dir).parts[0]].add(path.stem)
+    for root in roots:
+        if root.is_symlink() or not root.is_dir():
+            raise SyncError("项目目录在打包期间改变，请刷新后重试。")
+        for path in regular_files(root, mirror=root / "memory"):
+            rel = path.relative_to(root)
+            if (rel.parts[0] == "memory" or path in selected
+                    or selected_ids[root.name].intersection(rel.parts[:-1])):
+                yield path, "projects/" + root.name + "/" + rel.as_posix()
+
+    history = layout.projects_dir.parent / "file-history"
+    if not history.is_symlink():
+        for sid in sorted(path.stem for path in selected):
+            folder = history / sid
+            for path in regular_files(folder):
+                yield path, "file-history/" + sid + "/" + path.relative_to(folder).as_posix()
+    if include_global:
+        for name in sorted(GLOBAL_NAMES):
+            root = layout.projects_dir.parent / name
+            if root.is_symlink():
+                continue
+            if root.is_file():
+                yield root, "global/" + name
+            elif root.is_dir():
+                for path in regular_files(root):
+                    yield path, "global/" + name + "/" + path.relative_to(root).as_posix()
 
 
 def export_bundle(layout: ClaudeLayout, ref: ProfileRef, output: Path, password: str,
@@ -272,61 +359,37 @@ def export_bundle(layout: ClaudeLayout, ref: ProfileRef, output: Path, password:
         raise SyncError("迁移包文件已存在，请选择新的文件名。")
     indexes = local_json_files(ref.session_dir)
     signatures = {p: _signature(p) for p in indexes}
-    if any(signature[0] > MAX_INDEX_BYTES for signature in signatures.values()):
+    if any(signature.size > MAX_INDEX_BYTES for signature in signatures.values()):
         raise SyncError("单个会话索引超过 32 MiB，无法导出。")
     context = account_context(layout, ref, deep=True)
     if context["missingTranscripts"] or context.get("invalidTranscripts") or not indexes:
         raise SyncError("来源为空，或对话记录缺失或无效，无法导出。")
     output.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    selected, linked, cwd_by_root = _linked_transcripts(layout, indexes, signatures)
-    selected_ids = defaultdict(set)
-    for transcript in selected:
-        selected_ids[transcript.relative_to(layout.projects_dir).parts[0]].add(transcript.stem)
+    selected, cwd_by_root = _linked_transcripts(layout, indexes, signatures)
     roots = sorted({Path(root) for root in context["projectRoots"]}
-                   | {layout.projects_dir / key for key in selected_ids})
-    inputs = [(p, "indexes/" + p.name) for p in indexes]
+                   | {layout.projects_dir / path.relative_to(layout.projects_dir).parts[0] for path in selected})
+    if any(root.name not in cwd_by_root for root in roots):
+        raise SyncError("无法确定项目目录的原始路径。")
+    inputs = []
     memories = []
-    for root in roots:
-        if root.is_symlink() or root.name not in cwd_by_root:
-            raise SyncError("无法确定项目目录的原始路径。")
-        for p in regular_files(root):
-            rel = p.relative_to(root)
-            if rel.parts[0] == "memory":
-                memories.append(p)
-            elif p not in selected and not selected_ids[root.name].intersection(rel.parts[:-1]):
-                continue
-            inputs.append((p, "projects/" + root.name + "/" + rel.as_posix()))
-    history = layout.projects_dir.parent / "file-history"
-    for sid in linked:
-        folder = history / sid
-        if not history.is_symlink() and folder.is_dir() and not folder.is_symlink():
-            inputs.extend((p, "file-history/" + sid + "/" + p.relative_to(folder).as_posix())
-                          for p in regular_files(folder))
-    if include_global:
-        for name in sorted(GLOBAL_NAMES):
-            root = layout.projects_dir.parent / name
-            if root.is_symlink():
-                continue
-            if root.is_file():
-                inputs.append((root, "global/" + name))
-            elif root.is_dir():
-                inputs.extend((p, "global/" + name + "/" + p.relative_to(root).as_posix())
-                              for p in regular_files(root))
-    if len(inputs) >= MAX_MEMBERS:
-        raise SyncError("账号文件过多，超出迁移包文件数上限。")
-    for path, _ in inputs:
+    for path, name in _bundle_inputs(layout, indexes, roots, selected, include_global):
+        if len(inputs) >= MAX_MEMBERS - 1:
+            raise SyncError("账号文件过多，超出迁移包文件数上限。")
+        inputs.append((path, name))
         if path not in signatures:
             signatures[path] = _signature(path)
+        if name.startswith("projects/") and name.split("/", 3)[2] == "memory":
+            memories.append(path)
     context["projectCount"] = len(roots)
     context["memoryFileCount"] = len(memories)
-    context["memoryBytes"] = sum(signatures[path][0] for path in memories)
+    context["memoryBytes"] = sum(signatures[path].size for path in memories)
     context["globalMemoryPresent"] = any(name == "global/CLAUDE.md" for _, name in inputs)
     context["transcriptFileCount"] = sum(
         name.startswith("projects/") and _is_transcript(PurePosixPath(name.removeprefix("projects/")))
         for _, name in inputs)
     if progress:
         progress("scan", "关联会话分支与记忆", "completed", f"{len(indexes)} 个会话")
-    total = sum(signatures[path][0] for path, _ in inputs)
+    total = sum(signatures[path].size for path, _ in inputs)
     if total > MAX_BYTES:
         raise SyncError("账号数据超过当前 32 GiB 迁移包上限。")
     records = []
@@ -337,8 +400,8 @@ def export_bundle(layout: ClaudeLayout, ref: ProfileRef, output: Path, password:
                 valid_payload_path(name)
                 # Materialize hard-linked files independently. Import accepts regular files only.
                 info = tarfile.TarInfo(name)
-                info.size, info.mode = signatures[path][0], 0o600
-                with path.open("rb") as stream:
+                info.size, info.mode = signatures[path].size, 0o600
+                with _source_stream(path, signatures[path]) as stream:
                     reader = _DigestReader(stream)
                     tar.addfile(info, reader)
                 records.append({"path": name, "size": info.size, "sha256": reader.digest.hexdigest()})
@@ -357,19 +420,24 @@ def export_bundle(layout: ClaudeLayout, ref: ProfileRef, output: Path, password:
             info = tarfile.TarInfo("manifest.json")
             info.size, info.mode = len(payload), 0o600
             tar.addfile(info, io.BytesIO(payload))
-        if {p.name for p in local_json_files(ref.session_dir)} != {p.name for p in indexes}:
-            raise SyncError("来源会话列表在打包期间改变，请重试。")
+        # Check membership as well as individual signatures. A newly created
+        # memory file must not silently disappear from a mirrored snapshot.
+        fresh = _bundle_inputs(layout, local_json_files(ref.session_dir), roots, selected, include_global)
+        if any(before != after for before, after in zip_longest(inputs, fresh)):
+            raise SyncError("来源文件列表在打包期间改变，请等待会话结束后重试。")
         for path, signature in signatures.items():
             if not path.exists() or _signature(path) != signature:
                 raise SyncError("来源记录在打包期间改变，请等待会话结束后重试。")
         if progress:
             progress("package", "打包账号上下文", "completed", f"{len(inputs)} 个文件")
             progress("encrypt", "加密迁移包", "running", None)
-        # Publish only a completed package, without replacing an existing export.
         staged = Path(folder) / "export.crsync"
+        # The temporary cipher and final package coexist until publication.
+        _check_space(staged.parent, 2 * archive.stat().st_size + 4096)
         encrypt(archive, staged, password)
         if staged.stat().st_size > MAX_BYTES:
             raise SyncError("加密后的迁移包超过 32 GiB，无法导入。")
+        # Publish only a completed package, without replacing an existing export.
         try:
             os.link(staged, output)
         except FileExistsError as exc:
@@ -389,6 +457,7 @@ def open_bundle(encrypted: Path, destination: Path, password: str, progress=None
     # copy one level deeper until all files, including the manifest, have been checked.
     with tempfile.TemporaryDirectory(dir=destination.parent, prefix=".crsync-import-") as temp:
         archive = Path(temp) / "archive.tar.gz"
+        _check_space(archive.parent, 2 * _signature(encrypted).size)
         decrypt(encrypted, archive, password)
         staged = private_dir(Path(temp) / "payload")
         _extract_archive(archive, staged)
@@ -404,7 +473,7 @@ def open_bundle(encrypted: Path, destination: Path, password: str, progress=None
 
 def _extract_archive(archive: Path, destination: Path) -> None:
     seen: set[str] = set()
-    total = 0
+    total = available = 0
     try:
         with tarfile.open(archive, "r:gz") as tar:
             for member in tar:
@@ -417,8 +486,12 @@ def _extract_archive(archive: Path, destination: Path) -> None:
                 elif member.size > MAX_MANIFEST_BYTES:
                     raise SyncError("迁移清单过大。")
                 total += member.size
-                if total > MAX_BYTES or member.size + 64 * 1024 ** 2 > shutil.disk_usage(destination).free:
-                    raise SyncError("迁移包过大或磁盘空间不足。")
+                if total > MAX_BYTES:
+                    raise SyncError("解包后的数据超过 32 GiB。")
+                # Budget groups of small files without a disk usage syscall per entry.
+                if len(seen) % 128 == 1 or member.size > available:
+                    available = _check_space(destination, member.size)
+                available -= member.size
                 path = destination / member.name
                 path.parent.mkdir(parents=True, exist_ok=True)
                 stream = tar.extractfile(member)
@@ -729,7 +802,7 @@ def _map_lines(source: Path, target: Path, mapping: PathMapping, metadata_only: 
 
 def materialize_file(source: Path, target: Path, mapping: PathMapping, *, index: bool = False,
                      metadata_only: bool = False) -> None:
-    size = _signature(source)[0]
+    size = _signature(source).size
     if target.is_symlink() or (target.exists() and target.samefile(source)):
         raise SyncError("迁移文件的目标位置无效。")
     target.parent.mkdir(parents=True, exist_ok=True)
