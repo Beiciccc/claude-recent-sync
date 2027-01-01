@@ -1,42 +1,22 @@
 from __future__ import annotations
 
-import hashlib
-import json
-import os
-import shutil
-import threading
 import tempfile
+import threading
 import time
 import uuid
 from pathlib import Path
 from typing import Any
 
 from .accounts import AccountCatalog, account_context, context_signature, default_selections, project_key
-from .bundles import GLOBAL_NAMES, MAX_MANIFEST_BYTES, PathMapping, materialize_file, private_dir, regular_files, validate_bundle, validate_manifest
-from .cli import ProfileRef, SyncError, file_sha256, index_hashes, local_json_files, safe_load_json
-from .storage import remove_package
-from .workflow import (
-    detailed_plan, iso_now, profile_summary, run_sync_workflow,
-    require_idle_branches, retained_issues, stale_resume_ids,
+from .bundles import (
+    GLOBAL_NAMES, MAX_MANIFEST_BYTES, PathMapping, materialize_file, private_dir, regular_files,
+    validate_bundle, validate_manifest,
 )
-
-
-def atomic_copy(source: Path, target: Path) -> None:
-    target.parent.mkdir(parents=True, exist_ok=True)
-    temporary = target.with_name("." + target.name + "." + uuid.uuid4().hex + ".tmp")
-    try:
-        shutil.copy2(source, temporary)
-        os.replace(temporary, target)
-    finally:
-        temporary.unlink(missing_ok=True)
-
-
-def checked_destination(root: Path, relative: str) -> Path:
-    path = root / relative
-    if (path.is_symlink() or root.resolve() not in path.resolve().parents
-            or any(parent.is_symlink() for parent in path.parents if parent != root and root in parent.parents)):
-        raise SyncError("目标目录包含越界路径或符号链接，请检查后重试。")
-    return path
+from .cli import ProfileRef, SyncError, doctor_profile, file_sha256, index_hashes, local_json_files, safe_load_json
+from .migration_plan import file_plan, inspect_files, plan_signature
+from .migration_writes import apply_import, atomic_copy, restore_import as restore_import
+from .storage import remove_package
+from .workflow import detailed_plan, iso_now, profile_summary, retained_issues, run_sync_workflow
 
 
 class AccountTransfers:
@@ -121,52 +101,19 @@ class AccountTransfers:
                 "health": {"ok": True, "invalidIndexes": [], "missingTranscripts": [],
                            "invalidTranscripts": []}}
 
-    def memory_plan(self, layout, ref, *, package=None, mapping=None, paths=None, include_global=True):
-        rows = []
-        if package is None:
-            roots = account_context(layout, ref)["projectRoots"]
-            files = [p for root in roots for p in regular_files(Path(root) / "memory")]
-            if include_global:
-                for name in GLOBAL_NAMES:
-                    p = layout.projects_dir.parent / name
-                    if p.is_file() and not p.is_symlink():
-                        files.append(p)
-                    elif p.is_dir() and not p.is_symlink():
-                        files.extend(regular_files(p))
-            rows = [{"path": str(p.relative_to(layout.projects_dir.parent)), "kind": "shared", "size": p.stat().st_size,
-                     "currentSha256": file_sha256(p)}
-                    for p in files]
-        else:
-            root, data = package
-            key_map = {row["key"]: project_key(row["target"]) for row in paths}
-            with tempfile.TemporaryDirectory(dir=self.state_dir) as folder:
-                expected = set()
-                for record in data["files"]:
-                    rel = Path(record["path"])
-                    if rel.parts[0] == "projects" and "memory" in rel.parts[2:]:
-                        destination = Path("projects", key_map[rel.parts[1]], *rel.parts[2:])
-                    elif rel.parts[0] == "global" and include_global:
-                        destination = Path(*rel.parts[1:])
-                    else:
-                        continue
-                    expected.add(destination.as_posix())
-                    target = checked_destination(layout.projects_dir.parent, destination.as_posix())
-                    staged = Path(folder) / destination
-                    materialize_file(root / rel, staged, mapping,
-                                     metadata_only=rel.parts[:3] == ("global", "codex-context", "index"))
-                    kind = "added" if not target.exists() else "unchanged" if file_sha256(staged) == file_sha256(target) else "updated"
-                    rows.append({"path": destination.as_posix(), "kind": kind, "size": staged.stat().st_size,
-                                 "currentSha256": file_sha256(target) if target.is_file() else None})
-                for key in key_map.values():
-                    for p in regular_files(layout.projects_dir / key / "memory"):
-                        rel = p.relative_to(layout.projects_dir.parent).as_posix()
-                        if rel not in expected:
-                            rows.append({"path": rel, "kind": "deleted", "size": p.stat().st_size,
-                                         "currentSha256": file_sha256(p)})
-        counts = {kind: sum(row["kind"] == kind for row in rows)
-                  for kind in ("added", "updated", "deleted", "unchanged", "shared")}
-        return {"files": sorted(rows, key=lambda row: row["path"]), "counts": counts,
-                "changed": sum(counts[kind] for kind in ("added", "updated", "deleted"))}
+    @staticmethod
+    def shared_memory(layout, roots, include_global):
+        files = [p for root in roots for p in regular_files(Path(root) / "memory")]
+        if include_global:
+            for name in GLOBAL_NAMES:
+                p = layout.projects_dir.parent / name
+                if p.is_file() and not p.is_symlink():
+                    files.append(p)
+                elif p.is_dir() and not p.is_symlink():
+                    files.extend(regular_files(p))
+        return file_plan([{"path": str(p.relative_to(layout.projects_dir.parent)), "kind": "shared",
+                           "size": p.stat().st_size, "currentSha256": file_sha256(p)}
+                          for p in files])
 
     def _package_view(self, key, target_layout, mappings, include_global, index_dir):
         pair = self.packages().get(key)
@@ -184,7 +131,9 @@ class AccountTransfers:
             mapping.rules[data["sourceHome"] + "/.claude/projects/" + row["key"]] = (
                 str(target_layout.projects_dir / project_key(row["target"])))
         keys = [project_key(row["target"]) for row in project_paths]
-        if len(keys) != len(set(keys)):
+        if any(len(key) > 255 for key in keys):
+            raise SyncError("映射后的项目路径过长，请使用较短的目标目录。")
+        if len(keys) != len({key.casefold() for key in keys}):
             raise SyncError("多个来源项目映射到相同目录，请调整项目路径。")
         # Materialize only for the duration of this request. Leaving a deterministic
         # cache behind would preserve private indexes even after removing a package.
@@ -249,6 +198,8 @@ class AccountTransfers:
         before = index_hashes(target.session_dir)
         is_package = source_key.startswith("package:")
         paths = []
+        payload = file_plan([])
+        has_global = False
         if is_package:
             source_summary = self.package_summary(source_key, source_profile, rows)
             root, data, mapping, paths, source, scope = self._package_view(
@@ -256,16 +207,18 @@ class AccountTransfers:
             source_layout = None
             incoming = index_hashes(source.session_dir)
             fingerprint = file_sha256(root / "manifest.json")
-            memory = self.memory_plan(target_layout, target, package=(root, data), mapping=mapping,
-                                      paths=paths, include_global=include_global)
+            inventory = inspect_files(home=target_layout.projects_dir.parent, root=root, data=data,
+                                      paths=paths, mapping=mapping, include_global=include_global, work=index_dir)
+            memory, payload = inventory.memory, inventory.payload
+            has_global = any(record["path"].startswith("global/") for record in data["files"])
         else:
             source_layout, source = self.catalog.resolve(source_key, source_profile, rows=rows)
             incoming = index_hashes(source.session_dir)
             source_summary = profile_summary(source_layout, source)
             scope = account_context(source_layout, source)
-            scope.pop("projectRoots", None)
+            roots = scope.pop("projectRoots", [])
             fingerprint = context_signature(source_layout, source)
-            memory = self.memory_plan(source_layout, source, include_global=include_global)
+            memory = self.shared_memory(source_layout, roots, include_global)
         source_summary.update(self.identity(source_key, rows))
         target_summary = profile_summary(target_layout, target)
         target_summary.update(self.identity(target_key, rows))
@@ -289,47 +242,45 @@ class AccountTransfers:
         params = {"source_key": source_key, "target_key": target_key, "source_profile": source.profile_id,
                   "target_profile": target.profile_id, "include_global": include_global,
                   "mappings": dict(mappings or {}), "mode": mode}
+        target_signature = plan_signature(context_signature(target_layout, target), memory, payload)
         with self.lock:
-            self.plans[plan_id] = {"params": params, "fingerprint": fingerprint,
-                                   "incoming": incoming, "before": before,
-                                   "targetFingerprint": hashlib.sha256(
-                                       (context_signature(target_layout, target)
-                                        + json.dumps(memory["files"], sort_keys=True)).encode()).hexdigest(),
-                                   "blockers": blockers}
+            self.plans[plan_id] = {"params": params, "fingerprint": fingerprint, "incoming": incoming,
+                                   "before": before, "targetFingerprint": target_signature, "blockers": blockers}
             if len(self.plans) > 128:
                 self.plans.pop(next(iter(self.plans)))
         return {"accounts": rows, "source": source_summary, "target": target_summary,
                 "plan": plan, "planId": plan_id, "context": scope, "mode": mode,
                 "projectMappings": paths, "missingPaths": missing_paths, "blockers": blockers,
-                "generatedAt": iso_now(), "includeGlobal": include_global, "memoryPlan": memory}
+                "generatedAt": iso_now(), "includeGlobal": include_global, "memoryPlan": memory,
+                "payloadPlan": payload, "hasGlobal": has_global}
 
     def run(self, plan_id, progress=None, settle_delay=5):
         with self.lock:
-            frozen = self.plans.pop(plan_id, None)
-        if frozen is None:
+            reviewed = self.plans.pop(plan_id, None)
+        if reviewed is None:
             raise SyncError("比较结果已过期，请刷新后重试。")
-        if frozen["blockers"]:
-            raise SyncError(" ".join(frozen["blockers"]))
-        params = frozen["params"]
-        fresh = self.preview(**params)
-        with self.lock:
-            current = self.plans.pop(fresh["planId"], None)
-        if (not current or current["incoming"] != frozen["incoming"] or current["before"] != frozen["before"]
-                or current["fingerprint"] != frozen["fingerprint"]
-                or current["targetFingerprint"] != frozen["targetFingerprint"] or current["blockers"]):
-            raise SyncError("账号数据自比较后已改变，请刷新差异再同步。")
+        if reviewed["blockers"]:
+            raise SyncError(" ".join(reviewed["blockers"]))
+        params = reviewed["params"]
         target_layout, target = self.catalog.resolve(params["target_key"], params["target_profile"])
         if params["source_key"].startswith("package:"):
             with tempfile.TemporaryDirectory(dir=self.state_dir, prefix=".apply-") as folder:
-                result = self._import(params, target_layout, target, progress, settle_delay, Path(folder))
+                result = self._import(reviewed, target_layout, target, progress, settle_delay, Path(folder))
             result["source"].update(self.identity(params["source_key"]))
             result["target"].update(self.identity(params["target_key"]))
             return result
+        fresh = self.preview(**params)
+        with self.lock:
+            current = self.plans.pop(fresh["planId"], None)
+        if (not current or current["incoming"] != reviewed["incoming"] or current["before"] != reviewed["before"]
+                or current["fingerprint"] != reviewed["fingerprint"]
+                or current["targetFingerprint"] != reviewed["targetFingerprint"] or current["blockers"]):
+            raise SyncError("账号数据自比较后已改变，请刷新差异再同步。")
         source_layout, source = self.catalog.resolve(params["source_key"], params["source_profile"])
         before_context = account_context(source_layout, source)
         result = run_sync_workflow(target_layout, source, target, progress=progress, settle_delay=settle_delay,
-                                   delete=params["mode"] == "mirror", expected_source=frozen["incoming"],
-                                   expected_target=frozen["before"])
+                                   delete=params["mode"] == "mirror", expected_source=reviewed["incoming"],
+                                   expected_target=reviewed["before"])
         context = account_context(target_layout, target)
         if (not set(before_context["projectRoots"]).issubset(context["projectRoots"])
                 or context["missingTranscripts"] or context.get("invalidTranscripts")):
@@ -342,205 +293,69 @@ class AccountTransfers:
             progress("memory", "核验关联记忆", "completed", f"{context['memoryFileCount']} 个共享项目记忆文件")
         return result
 
-    def _import(self, params, layout, target, progress, settle_delay, index_dir):
+    def _import(self, reviewed, layout, target, progress, settle_delay, work):
         def emit(key, title, state, detail=None):
             if progress:
                 progress(key, title, state, detail)
 
-        root, data, mapping, paths, source, scope = self._package_view(
-            params["source_key"], layout, params["mappings"], params["include_global"], index_dir)
-        emit("scan", "验证迁移包", "running")
-        validate_bundle(root)
-        emit("scan", "验证迁移包", "completed", f"{data['indexCount']} 个会话")
-        key_map = {row["key"]: project_key(row["target"]) for row in paths}
+        started = iso_now()
+        params = reviewed["params"]
         delete = params["mode"] == "mirror"
+        emit("scan", "验证迁移包", "running")
+        root, data, mapping, paths, source, _ = self._package_view(
+            params["source_key"], layout, params["mappings"], params["include_global"], work / "indexes")
+        if (file_sha256(root / "manifest.json") != reviewed["fingerprint"]
+                or index_hashes(source.session_dir) != reviewed["incoming"]
+                or index_hashes(target.session_dir) != reviewed["before"]
+                or any(not Path(row["target"]).is_dir() for row in paths)):
+            raise SyncError("迁移包、工作区或项目路径已改变，请刷新差异再同步。")
+        if validate_bundle(root) != data:
+            raise SyncError("迁移包已改变，请重新打开。")
+        emit("scan", "验证迁移包", "completed", f"{data['indexCount']} 个会话")
         initial = detailed_plan(source, target, delete=delete)
-        backup = private_dir(layout.backup_root / (time.strftime("%Y%m%dT%H%M%S") + "-import-" + uuid.uuid4().hex[:8]))
-        stage = private_dir(self.state_dir / "staging" / uuid.uuid4().hex)
-        mutations = []
-        home = layout.projects_dir.parent
-        try:
-            emit("prepare", "准备路径与记忆", "running")
-            for number, record in enumerate(data["files"]):
-                rel = Path(record["path"])
-                if rel.parts[0] == "indexes":
-                    continue
-                if rel.parts[0] == "global":
-                    if not params["include_global"]:
-                        continue
-                    destination = Path(*rel.parts[1:])
-                elif rel.parts[0] == "file-history":
-                    destination = rel
-                else:
-                    destination = Path("projects", key_map[rel.parts[1]], *rel.parts[2:])
-                checked_destination(home, destination.as_posix())
-                staged = stage / destination
-                if rel.parts[0] == "file-history" or (
-                        rel.parts[0] == "projects" and rel.parts[2] != "memory" and rel.suffix != ".jsonl"):
-                    staged.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(root / rel, staged)
-                else:
-                    materialize_file(root / rel, staged, mapping,
-                                     metadata_only=rel.parts[:3] == ("global", "codex-context", "index"))
-                mutations.append({"relative": destination.as_posix(), "sha256": file_sha256(staged)})
-                if number % 500 == 0:
-                    emit("prepare", "准备路径与记忆", "running", f"{number + 1} / {len(data['files'])}")
-            # Only selected project memory directories are mirrored; unrelated transcripts stay intact.
-            covered = {row["relative"] for row in mutations}
-            for mapped_key in key_map.values():
-                memory = layout.projects_dir / mapped_key / "memory"
-                for p in memory.rglob("*"):
-                    if p.is_file():
-                        rel = p.relative_to(home).as_posix()
-                        if rel not in covered:
-                            checked_destination(home, rel)
-                            mutations.append({"relative": rel, "sha256": None})
-            emit("prepare", "准备路径与记忆", "completed", f"{len(mutations)} 个文件")
-            emit("backup", "备份目标账号", "running")
-            index_backup = backup / "target-before-sync"
-            index_backup.mkdir()
-            for p in local_json_files(target.session_dir):
-                shutil.copy2(p, index_backup / p.name)
-            for row in mutations:
-                dest = checked_destination(home, row["relative"])
-                row["existed"] = dest.exists()
-                if dest.exists():
-                    if not dest.is_file():
-                        raise SyncError("目标文件位置被目录占用。")
-                    atomic_copy(dest, backup / "context-before" / row["relative"])
-                    row["beforeSha256"] = file_sha256(backup / "context-before" / row["relative"])
-            manifest = {"kind": "account-import", "createdAt": iso_now(), "claudeHome": str(home),
-                        "source": {"account_id": source.account_id, "profile_id": source.profile_id},
-                        "target": {"account_id": target.account_id, "profile_id": target.profile_id,
-                                   "session_dir": str(target.session_dir)},
-                        "sourceCount": data["indexCount"], "targetCountBefore": initial["targetCountBefore"],
-                        "added": initial["added"], "updated": initial["updated"], "deleted": initial["deleted"],
-                        "mutations": mutations,
-                        "indexHashes": {p.name: file_sha256(p) for p in local_json_files(index_backup)}}
-            (backup / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=True, indent=2))
-            emit("backup", "备份目标账号", "completed")
-            emit("conflicts", "检查旧会话后台", "running")
-            require_idle_branches(target, stale_resume_ids(initial))
-            emit("conflicts", "检查旧会话后台", "completed", "没有需要关闭的旧分支")
-            emit("mirror", "写入上下文与记忆", "running")
-            try:
-                for row in mutations:
-                    dest = checked_destination(home, row["relative"])
-                    if row["sha256"] is None:
-                        dest.unlink(missing_ok=True)
-                    else:
-                        atomic_copy(stage / row["relative"], dest)
-                target.session_dir.mkdir(parents=True, exist_ok=True)
-                expected = {p.name for p in local_json_files(source.session_dir)}
-                for p in local_json_files(target.session_dir):
-                    if delete and p.name not in expected:
-                        p.unlink()
-                for p in local_json_files(source.session_dir):
-                    atomic_copy(p, target.session_dir / p.name)
-                for row in mutations:
-                    dest = checked_destination(home, row["relative"])
-                    if (row["sha256"] is None and dest.exists()) or (
-                        row["sha256"] is not None and file_sha256(dest) != row["sha256"]
-                    ):
-                        raise SyncError("写入后的文件校验失败。")
-                emit("mirror", "写入上下文与记忆", "completed")
-                emit("settle", "延迟复查", "running", f"{settle_delay} 秒")
+        stage = private_dir(work / "files")
+        emit("prepare", "准备转录、附件与记忆", "running")
+        inventory = inspect_files(
+            home=layout.projects_dir.parent, root=root, data=data, paths=paths, mapping=mapping,
+            include_global=params["include_global"], work=work, stage=stage,
+            progress=lambda done, total: emit("prepare", "准备转录、附件与记忆", "running", f"{done} / {total}"),
+        )
+        signature = plan_signature(context_signature(layout, target), inventory.memory, inventory.payload)
+        if signature != reviewed["targetFingerprint"]:
+            raise SyncError("目标转录、附件或记忆自比较后已改变，请刷新差异再同步。")
+        emit("prepare", "准备转录、附件与记忆", "completed", f"{len(inventory.mutations)} 个文件有变更")
+        context, health = {}, {}
+
+        def verify():
+            emit("mirror", "备份并写入变更", "completed")
+            emit("settle", "延迟复查", "running", f"{settle_delay:g} 秒后检查目标工作区")
+            if settle_delay > 0:
                 time.sleep(settle_delay)
-                final = detailed_plan(source, target, delete=delete)
-                context = account_context(layout, target)
-                for row in mutations:
-                    dest = checked_destination(home, row["relative"])
-                    if (row["sha256"] is None and dest.exists()) or (
-                        row["sha256"] is not None and (not dest.is_file() or file_sha256(dest) != row["sha256"])
-                    ):
-                        raise SyncError("上下文或记忆在延迟复查时发生变化，同步已回滚。请结束正在运行的会话后重试。")
-                if final["changed"] or context["missingTranscripts"] or context.get("invalidTranscripts"):
-                    raise SyncError("Claude 再次改变了目标记录，同步已回滚。请退出 Claude 后重试。")
-            except Exception:
-                restore_import(backup, layout, create_safety_backup=False)
-                raise
-            emit("settle", "延迟复查", "completed", "索引、转录与记忆验证通过")
+            health.update(doctor_profile(layout, target))
+            context.update(account_context(layout, target))
             context.pop("projectRoots", None)
-            return {"id": uuid.uuid4().hex, "operation": "sync", "status": "success",
-                    "completedAt": iso_now(), "counts": initial["counts"], "context": context, "mode": params["mode"],
-                    "source": {"accountId": source.account_id, "profileId": source.profile_id},
-                    "target": {"accountId": target.account_id, "profileId": target.profile_id},
-                    "targetCountAfter": len(local_json_files(target.session_dir)), "backup": str(backup),
-                    "exactSame": True, "semanticSame": True, "stoppedBackends": [],
-                    "targetHealth": {"missingTranscripts": [], "invalidIndexes": [], "ok": True}}
-        finally:
-            shutil.rmtree(stage, ignore_errors=True)
+            if not health["ok"] or context["missingTranscripts"] or context.get("invalidTranscripts"):
+                raise SyncError("目标会话与关联转录未通过检查，请核对项目路径和工作区。")
 
-
-def restore_import(backup: Path, layout, create_safety_backup=True):
-    data = safe_load_json(backup / "manifest.json")
-    if not isinstance(data, dict) or data.get("kind") != "account-import":
-        raise SyncError("无效的上下文备份。")
-    home = layout.projects_dir.parent
-    if Path(data["claudeHome"]).resolve() != home.resolve():
-        raise SyncError("备份属于另一台电脑。")
-    target_dir = Path(data["target"]["session_dir"])
-    valid_target = any(
-        row["accountId"] == data["target"]["account_id"]
-        and any(p["profileId"] == data["target"]["profile_id"] for p in row["profiles"])
-        and catalog.layouts[row["deployment"]].profile_ref(row["accountId"], data["target"]["profile_id"]).session_dir.resolve() == target_dir.resolve()
-        for catalog in [AccountCatalog(layout)] for row in catalog.accounts()
-    )
-    if not valid_target:
-        raise SyncError("备份目标目录无效。")
-    for row in data["mutations"]:
-        checked_destination(home, row["relative"])
-        if row["existed"] and file_sha256(backup / "context-before" / row["relative"]) != row["beforeSha256"]:
-            raise SyncError("备份记忆文件校验失败。")
-    if {p.name: file_sha256(p) for p in local_json_files(backup / "target-before-sync")} != data["indexHashes"]:
-        raise SyncError("备份会话索引校验失败。")
-    current_ids = set()
-    target_ref = ProfileRef(data["target"]["account_id"], data["target"]["profile_id"], target_dir, None)
-    expected_ids = {(safe_load_json(p) or {}).get("cliSessionId") for p in local_json_files(backup / "target-before-sync")}
-    for p in local_json_files(target_dir):
-        sid = (safe_load_json(p) or {}).get("cliSessionId")
-        if isinstance(sid, str) and sid not in expected_ids:
-            current_ids.add(sid)
-    if create_safety_backup:
-        require_idle_branches(target_ref, current_ids)
-    safety = None
-    if create_safety_backup:
-        safety = private_dir(layout.backup_root / (time.strftime("%Y%m%dT%H%M%S") + "-restore-" + uuid.uuid4().hex[:8]))
-        (safety / "target-before-sync").mkdir()
-        for p in local_json_files(target_dir):
-            shutil.copy2(p, safety / "target-before-sync" / p.name)
-        reverse = dict(data)
-        reverse["mutations"] = []
-        reverse["createdAt"] = iso_now()
-        reverse["targetCountBefore"] = len(local_json_files(target_dir))
-        reverse["indexHashes"] = {p.name: file_sha256(p) for p in local_json_files(safety / "target-before-sync")}
-        for row in data["mutations"]:
-            dest = checked_destination(home, row["relative"])
-            reverse["mutations"].append({"relative": row["relative"], "existed": dest.is_file(), "sha256": None,
-                                         "beforeSha256": file_sha256(dest) if dest.is_file() else None})
-            if dest.is_file():
-                atomic_copy(dest, safety / "context-before" / row["relative"])
-        (safety / "manifest.json").write_text(json.dumps(reverse, ensure_ascii=True, indent=2))
-    for row in reversed(data["mutations"]):
-        dest = checked_destination(home, row["relative"])
-        if row["existed"]:
-            atomic_copy(backup / "context-before" / row["relative"], dest)
+        backup = None
+        if initial["changed"] or inventory.mutations:
+            emit("mirror", "备份并写入变更", "running")
+            backup = apply_import(
+                layout=layout, source=source, target=target, initial=initial, stage=stage,
+                mutations=inventory.mutations, incoming=reviewed["incoming"], before=reviewed["before"],
+                delete=delete, verify=verify, copy=atomic_copy,
+            )
         else:
-            dest.unlink(missing_ok=True)
-    expected = {p.name for p in local_json_files(backup / "target-before-sync")}
-    for p in local_json_files(target_dir):
-        if p.name not in expected:
-            p.unlink()
-    for p in local_json_files(backup / "target-before-sync"):
-        atomic_copy(p, target_dir / p.name)
-    if {p.name: file_sha256(p) for p in local_json_files(target_dir)} != data["indexHashes"]:
-        raise SyncError("恢复后的会话索引校验失败。")
-    for row in data["mutations"]:
-        dest = checked_destination(home, row["relative"])
-        if row["existed"] and file_sha256(dest) != row["beforeSha256"]:
-            raise SyncError("恢复后的记忆文件校验失败。")
-        if not row["existed"] and dest.exists():
-            raise SyncError("恢复后出现多余的上下文文件。")
-    return {"id": uuid.uuid4().hex, "operation": "restore", "status": "success", "completedAt": iso_now(),
-            "target": {"accountId": data["target"]["account_id"], "profileId": data["target"]["profile_id"]},
-            "targetCountAfter": len(expected), "backup": str(safety) if safety else None}
+            verify()
+        emit("settle", "延迟复查", "completed", "会话关联和写入文件校验通过")
+        return {
+            "id": uuid.uuid4().hex, "operation": "sync", "status": "success",
+            "startedAt": started, "completedAt": iso_now(), "counts": initial["counts"],
+            "context": context, "mode": params["mode"], "targetHealth": health,
+            "source": {"accountId": source.account_id, "profileId": source.profile_id},
+            "target": {"accountId": target.account_id, "profileId": target.profile_id},
+            "sourceAccountKey": params["source_key"], "targetAccountKey": params["target_key"],
+            "sourceCount": len(reviewed["incoming"]), "targetCountBefore": len(reviewed["before"]),
+            "targetCountAfter": len(local_json_files(target.session_dir)), "backup": str(backup) if backup else None,
+            "exactSame": True, "semanticSame": True, "stoppedBackends": [],
+        }
