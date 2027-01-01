@@ -273,3 +273,28 @@ class ProfileIntegrityTests(unittest.TestCase):
         (directory / "local_folder.json").mkdir()
         health = doctor_profile(self.f.layout, self.f.source)
         self.assertEqual(health["invalidIndexes"], ["local_dangling.json", "local_folder.json"])
+
+    def test_long_project_path_uses_actual_transcript_directory(self):
+        index = self.f.source.session_dir / "local_main.json"
+        long_path = "/nested" * 60
+        write(index, {"cliSessionId": "source-session", "cwd": long_path, "originCwd": long_path,
+                      "createdAt": "2026-12-31", "completedTurns": None, "model": None})
+        context = account_context(self.f.layout, self.f.source)
+        self.assertEqual(context["projectRoots"], [str(self.transcript.parent)])
+        self.assertEqual(context["memoryFileCount"], 1)
+        self.assertTrue(doctor_profile(self.f.layout, self.f.source)["ok"])
+        self.assertTrue(context_signature(self.f.layout, self.f.source))
+
+    def test_invalid_display_metadata_does_not_break_utf8_preview(self):
+        service = AccountTransfers(self.f.layout, self.state)
+        index = self.f.source.session_dir / "local_main.json"
+        for field, value in (
+            ("title", '"\\ud800"'), ("cwd", '{}'), ("model", '[]'), ("cliSessionId", '[]'),
+            ("createdAt", "1e999"), ("originCwd", '"bad\\u0000path"'),
+        ):
+            with self.subTest(field=field):
+                index.write_text('{"cliSessionId":"source-session","%s":%s}' % (field, value))
+                result = service.preview("Claude/account-a", "Claude/account-b")
+                self.assertEqual(result["source"]["health"]["invalidIndexes"], ["local_main.json"])
+                self.assertTrue(result["blockers"])
+                json.dumps(result, ensure_ascii=False, allow_nan=False).encode("utf-8")

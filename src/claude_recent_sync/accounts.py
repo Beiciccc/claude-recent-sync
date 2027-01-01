@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import hashlib
 from pathlib import Path
 from typing import Any
@@ -85,16 +86,26 @@ class AccountCatalog:
 
 def _project_roots(layout: ClaudeLayout, links: list[SessionLink]) -> set[Path]:
     roots = set()
+    project_paths = set()
     for link in links:
         if link.transcript is None:
             continue
         relative = link.transcript.relative_to(layout.projects_dir)
         if len(relative.parts) > 1:
             roots.add(layout.projects_dir / relative.parts[0])
-        for cwd in link.project_paths:
-            candidate = layout.projects_dir / project_key(cwd)
+        project_paths.update(link.project_paths)
+    for cwd in project_paths:
+        candidate = layout.projects_dir / project_key(cwd)
+        if candidate in roots:
+            continue
+        try:
             if not candidate.is_symlink() and candidate.is_dir():
                 roots.add(candidate)
+        except OSError as exc:
+            # A long cwd can exceed the component limit when flattened. The
+            # actual directory found via the transcript is already in roots.
+            if exc.errno != errno.ENAMETOOLONG:
+                raise
     return roots
 
 

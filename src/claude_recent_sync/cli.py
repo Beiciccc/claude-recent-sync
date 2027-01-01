@@ -4,6 +4,7 @@ import argparse
 import dataclasses
 import hashlib
 import json
+import math
 import os
 import shutil
 import stat
@@ -191,11 +192,12 @@ def _transcript_cache(path: Path, stamp: tuple[int, ...]) -> dict[str, Transcrip
     return {}
 
 
+def _open_regular(name: str, flags: int) -> int:
+    return os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
+
+
 def inspect_transcript(path: Path, *, deep: bool = True) -> TranscriptCheck:
     """Check UTF-8 JSON objects. Quick checks sample large files unless already fully checked."""
-    def opener(name: str, flags: int) -> int:
-        return os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
-
     try:
         info = path.lstat()
         if not stat.S_ISREG(info.st_mode):
@@ -207,7 +209,7 @@ def inspect_transcript(path: Path, *, deep: bool = True) -> TranscriptCheck:
         cached = cache.get("full") or cache.get(mode)
         if cached:
             return cached
-        with open(path, "rb", opener=opener) as stream:
+        with open(path, "rb", opener=_open_regular) as stream:
             if file_stamp(os.fstat(stream.fileno())) != stamp:
                 return TranscriptCheck(None, "changed")
             result = _check_records(stream, sample=sample)
@@ -727,10 +729,27 @@ def read_session_index(path: Path) -> dict[str, Any]:
     try:
         if not stat.S_ISREG(path.lstat().st_mode):
             return {}
-        data = _JSON_DECODER.decode(path.read_text(encoding="utf-8-sig"))
-    except (OSError, ValueError, RecursionError):
+        with open(path, "r", encoding="utf-8-sig", opener=_open_regular) as stream:
+            data = _JSON_DECODER.decode(stream.read())
+        if not isinstance(data, dict):
+            return {}
+        # Optional metadata can be absent or null in older indexes. Values shown
+        # in the UI must still be renderable and serializable as UTF-8 JSON.
+        for key in ("sessionId", "cliSessionId", "title", "cwd", "originCwd", "model"):
+            value = data.get(key)
+            if value is not None:
+                if not isinstance(value, str) or (key in {"cwd", "originCwd"} and "\x00" in value):
+                    return {}
+                value.encode("utf-8")
+        for key in ("createdAt", "lastActivityAt", "lastFocusedAt", "completedTurns"):
+            value = data.get(key)
+            if isinstance(value, str):
+                value.encode("utf-8")
+            elif value is not None and (type(value) not in {int, float} or not math.isfinite(value)):
+                return {}
+        return data
+    except (OSError, ValueError, RecursionError, OverflowError):
         return {}
-    return data if isinstance(data, dict) else {}
 
 
 @dataclasses.dataclass
