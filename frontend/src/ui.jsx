@@ -45,7 +45,12 @@ export function useDialogFocus(ref, onEscape) {
   escapeRef.current = onEscape;
   useEffect(() => {
     const root = ref.current;
-    (root?.querySelector("[data-autofocus]") || root)?.focus();
+    const preferred = root?.querySelector("[data-autofocus]");
+    // On a short display focusing a button below the fold can scroll the
+    // account identities out of sight before the user can review them.
+    const visible = preferred && preferred.getBoundingClientRect().bottom <= root.getBoundingClientRect().bottom;
+    (visible ? preferred : root)?.focus({ preventScroll: true });
+    if (root) root.scrollTop = 0;
     const onKey = (event) => {
       if (event.key === "Escape") escapeRef.current?.();
       if (event.key === "Tab") trapTab(event, root);

@@ -177,6 +177,8 @@ export function SyncReview({ snapshot, pending, onClose, onConfirm }) {
   const counts = plan.counts;
   const fromPackage = Boolean(source?.accountKey?.startsWith("package:"));
   const destructive = counts.deleted || memoryPlan?.counts.deleted || payloadPlan?.counts.updated || counts.targetAhead;
+  const needsAcknowledgement = Boolean(payloadPlan?.sharedUpdates || payloadPlan?.shorterUpdates);
+  const [acknowledged, setAcknowledged] = useState(false);
   const impact = [
     ["新增会话", counts.added], ["更新入口", counts.updated],
     [mode === "merge" ? "保留入口" : "移除入口", mode === "merge" ? counts.retained : counts.deleted],
@@ -202,12 +204,23 @@ export function SyncReview({ snapshot, pending, onClose, onConfirm }) {
       {counts.branchChanged > 0 && <p>{counts.branchChanged} 个入口将切换对话分支。</p>}
       {counts.targetAhead > 0 && <p className="review-warning">{counts.targetAhead} 个目标会话的活动时间更晚或轮数更多，同步将覆盖其入口。</p>}
       {fromPackage && <p className="review-warning">将新增或修改 {payloadPlan?.changed ?? 0} 个转录、附件和文件历史，新增或修改 {(memoryPlan?.counts.added || 0) + (memoryPlan?.counts.updated || 0)} 个记忆文件，移除 {memoryPlan?.counts.deleted || 0} 个项目记忆文件。共享文件会影响本机其他账号。</p>}
+      {needsAcknowledgement && <div className="shared-impact">
+        {payloadPlan.shorterUpdates > 0 && <strong>{payloadPlan.shorterUpdates} 份新转录比本机文件小，可能缺少本机较晚的消息。</strong>}
+        {payloadPlan.sharedUpdates > 0 && <>
+          <strong>{payloadPlan.sharedUpdates} 份将被覆盖的转录也供以下工作区使用</strong>
+          <ul>{payloadPlan.sharedWorkspaces.map((owner) => <li key={JSON.stringify(owner)}>
+            {accountName(owner, snapshot.accounts)} · {owner.accountKey.startsWith("Claude-3p/") ? "第三方模式" : "普通模式"} · {owner.profileId}
+          </li>)}</ul>
+        </>}
+        <label className="option-check"><input type="checkbox" checked={acknowledged} disabled={pending}
+          onChange={(e) => setAcknowledged(e.target.checked)} />我已核对转录差异，允许覆盖本机版本</label>
+      </div>}
       {fromPackage && snapshot.includeGlobal && <p>全局记忆已勾选，包中同名的全局文件会覆盖本机文件。</p>}
       <p className="review-note"><ShieldCheck size={15} />请先保存正在进行的工作。写入前会创建备份，便于恢复。</p>
     </div>
     <div className="dialog-actions">
       <button className="secondary-button" type="button" data-autofocus disabled={pending} onClick={onClose}>取消</button>
-      <button className={`primary-button ${destructive ? "destructive" : ""}`} type="button" disabled={pending} onClick={onConfirm}>
+      <button className={`primary-button ${destructive ? "destructive" : ""}`} type="button" disabled={pending || (needsAcknowledgement && !acknowledged)} onClick={onConfirm}>
         {pending ? <LoaderCircle size={15} className="spin" /> : <ArrowRight size={15} />}确认{mode === "merge" ? "合并" : "镜像"}
       </button>
     </div>
@@ -342,6 +355,13 @@ export default function SyncView({ snapshot, selection, onSelection, onDraft, on
       {fromPackage && snapshot.projectMappings?.length > 0 &&
         <MappingPanel key={snapshot.planId || snapshot.generatedAt} snapshot={snapshot} selection={selection}
           disabled={locked} onDraft={onDraft} onApply={onSelection} changed={mappingDraft} />}
+      {!dirty && Boolean(snapshot.payloadPlan?.sharedUpdates || snapshot.payloadPlan?.shorterUpdates) &&
+        <button type="button" className="caution-row" onClick={() => setFilter({ tab: "payload", kind: "updated" })}>
+          <AlertCircle size={15} />
+          <span>{snapshot.payloadPlan.sharedUpdates > 0 && `${snapshot.payloadPlan.sharedUpdates} 份转录也被其他工作区引用。`}
+            {snapshot.payloadPlan.shorterUpdates > 0 && `${snapshot.payloadPlan.shorterUpdates} 份新转录比本机文件小。`}查看将被覆盖的文件</span>
+          <ChevronRight size={15} />
+        </button>}
       {!dirty && counts.targetAhead > 0 &&
         <button type="button" className="caution-row" onClick={() => setFilter({ tab: "sessions", kind: "targetAhead" })}>
           <AlertCircle size={15} />{counts.targetAhead} 个目标会话的进度较新，写入前请核对

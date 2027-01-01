@@ -89,6 +89,7 @@ function RowSummary({ row, tab }) {
       <span className="cmp-identity">
         <span className="cmp-name">
           <strong title={title}>{title}</strong>
+          {row.sharedBy > 0 && <span className="cmp-ahead"><AlertTriangle size={13} aria-hidden="true" />其他工作区也在用</span>}
           {row.retainedMissing && <span className="cmp-ahead"><AlertTriangle size={13} aria-hidden="true" />转录未定位</span>}
           {row.targetAhead && (
             <span className="cmp-ahead"><AlertTriangle size={13} aria-hidden="true" />目标进度较新</span>
@@ -168,6 +169,9 @@ function RowDetails({ row, tab }) {
       <div className="cmp-impact">
         <span>
           {action}
+          {file && row.kind === "updated" && Number.isFinite(row.currentSize) &&
+            ` 目前 ${bytes(row.currentSize)}，写入后 ${bytes(row.size)}。`}
+          {row.sharedBy > 0 && ` 还会影响 ${row.sharedBy} 个使用此转录的工作区。`}
           {row.retainedMissing && "这个目标入口暂时找不到唯一转录，合并不会修复其关联。"}
           {row.targetAhead && "覆盖前请核对两端的对话轮数与最近活动时间。"}
           {!file && row.kind === "updated" && !differences.length && "下方常用字段一致，差异位于其他索引数据中。"}

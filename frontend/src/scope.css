@@ -73,3 +73,4 @@
   .scope-button { gap: 4px; padding-inline: 5px; }
 }
 .scope-meta em { display: block; font-size: 11px; color: var(--warning); font-style: normal; }
+.scope-list label:is(:hover, :focus-within) :is(.scope-text span, .scope-meta span) { color: var(--text-300); }

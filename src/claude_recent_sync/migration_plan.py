@@ -14,6 +14,7 @@ from .accounts import project_key
 from .bundles import PathMapping, materialize_file, regular_files
 from .cli import SyncError, file_sha256, file_stamp
 from .migration_writes import checked_destination
+from .shared_files import check_paths, references, transcript_id
 
 
 def file_plan(rows: list[dict]) -> dict:
@@ -27,6 +28,7 @@ def file_plan(rows: list[dict]) -> dict:
 def plan_signature(context: str, *plans: dict) -> str:
     digest = hashlib.sha256(context.encode())
     for plan in plans:
+        digest.update(json.dumps(plan.get("sharedWorkspaces", []), sort_keys=True).encode())
         for row in plan["files"]:
             digest.update(json.dumps(row, sort_keys=True, separators=(",", ":")).encode())
             digest.update(b"\0")
@@ -46,6 +48,34 @@ def _destination(rel: Path, keys: dict[str, str], include_global: bool):
     if rel.suffix == ".jsonl" and "tool-results" not in rel.parts[2:-1]:
         return path, "transcript"
     return path, "artifact"
+
+
+def check_transcript_paths(layout, data, paths):
+    keys = {row["key"]: project_key(row["target"]) for row in paths}
+    destinations = (_destination(Path(record["path"]), keys, False) for record in data["files"])
+    check_paths(layout, (record[0].as_posix() for record in destinations
+                         if record is not None and record[1] == "transcript"))
+
+
+def shared_overwrites(layout, target, plan):
+    """Bind other workspaces to the preview and identify potentially shorter replacements."""
+    updates = [row for row in plan["files"] if row["category"] == "transcript" and row["kind"] == "updated"]
+    ids = {transcript_id(row["path"]) for row in updates}
+    owners = references(layout, ids, exclude=target)
+    workspaces = set()
+    shared = 0
+    shorter = 0
+    for row in updates:
+        refs = {owner.workspace for owner in owners.get(transcript_id(row["path"]), ())}
+        workspaces.update(refs)
+        if refs:
+            row["sharedBy"] = len(refs)
+            shared += 1
+        if row["size"] < row["currentSize"]:
+            shorter += 1
+    plan.update(sharedUpdates=shared, shorterUpdates=shorter,
+                sharedWorkspaces=[{"accountKey": key, "profileId": profile}
+                                  for key, profile in sorted(workspaces)])
 
 
 def _normalized(value: str) -> str:
@@ -112,7 +142,7 @@ def inspect_files(*, home: Path, root: Path, data: dict, paths: list[dict], mapp
                 raise SyncError("迁移包在比较期间改变，请重新导入。")
             rows = memory if category in {"memory", "global"} else payload
             rows.append({"path": name, "kind": kind, "category": category, "size": size,
-                         "currentSha256": current})
+                         "currentSha256": current, "currentSize": path.stat().st_size if current else None})
             if progress and number % 100 == 0:
                 progress(number + 1, len(data["files"]))
 

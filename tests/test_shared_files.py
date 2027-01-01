@@ -142,3 +142,37 @@ class SharedMigrationTests(unittest.TestCase):
         with self.assertRaisesRegex(SyncError, "已改变"):
             restore_backup_workflow(self.layout, backup.name, review=self.reviews.consume(backup.name, view["restorePlanId"]))
         self.assertTrue(self.second.exists())
+
+    def test_shorter_transcript_replacing_another_workspace_is_identified(self):
+        self.f.index(self.f.source, "main", "source-session", "More recent", 60)
+        with self.transcript.open("ab") as output:
+            output.write(b'{"type":"user","message":"later"}\n' * 12)
+        plan = self.prepare()
+        self.assertEqual(plan["payloadPlan"]["sharedUpdates"], 1)
+        self.assertEqual(plan["payloadPlan"]["shorterUpdates"], 1)
+        self.assertEqual(plan["payloadPlan"]["sharedWorkspaces"], [
+            {"accountKey": "Claude/account-a", "profileId": "team-a"}])
+        row = next(row for row in plan["payloadPlan"]["files"] if row["category"] == "transcript")
+        self.assertGreater(row["currentSize"], row["size"])
+        self.assertEqual(row["sharedBy"], 1)
+        # No operation in another profile can silently add an unreviewed consumer.
+        other = self.layout.profile_ref("other", "another")
+        other.session_dir.mkdir(parents=True)
+        shutil.copy2(self.first, other.session_dir / self.first.name)
+        with self.assertRaisesRegex(SyncError, "已改变"):
+            self.service.run(plan["planId"], settle_delay=0)
+        self.assertEqual(len(self.transcript.read_text().splitlines()), 13)
+
+    def test_duplicate_prior_branch_in_another_project_is_blocked_before_writing(self):
+        index = self.source.source.session_dir / "local_main.json"
+        write(index, json.loads(index.read_text()) | {"priorCliSessionIds": ["old-session"]})
+        self.prepare()
+        other = self.f.home / "Another project"
+        other.mkdir()
+        view = self.service.preview("package:package", "Claude/account-b",
+                                    mappings={str(self.source.project): str(other)})
+        self.assertIsNone(view["planId"])
+        self.assertTrue(view["mappingError"])
+        self.assertIn("其他项目", view["blockers"][0])
+        self.assertTrue(doctor_profile(self.layout, self.f.target)["ok"])
+        self.assertFalse(self.layout.backup_root.exists())

@@ -14,7 +14,7 @@ from .bundles import (
     validate_bundle, validate_manifest,
 )
 from .cli import ProfileRef, SyncError, doctor_profile, file_sha256, index_hashes, local_json_files, safe_load_json
-from .migration_plan import file_plan, inspect_files, plan_signature
+from .migration_plan import check_transcript_paths, file_plan, inspect_files, plan_signature, shared_overwrites
 from .migration_writes import apply_import, atomic_copy, restore_import as restore_import
 from .project_paths import colliding_targets
 from .storage import remove_package
@@ -159,6 +159,10 @@ class AccountTransfers:
         if occupied:
             raise MappingIssue("目标目录会与本机其他项目共用同一记忆目录。请映射到原项目或选择其他路径。",
                                project_paths, occupied, data)
+        try:
+            check_transcript_paths(target_layout, data, project_paths)
+        except SyncError as issue:
+            raise MappingIssue(str(issue), project_paths, [row["target"] for row in project_paths], data) from issue
         # Materialize only for the duration of this request. Leaving a deterministic
         # cache behind would preserve private indexes even after removing a package.
         records = {item["path"]: item for item in data["files"] if item["path"].startswith("indexes/")}
@@ -258,6 +262,7 @@ class AccountTransfers:
             inventory = inspect_files(home=target_layout.projects_dir.parent, root=root, data=data,
                                       paths=paths, mapping=mapping, include_global=include_global, work=index_dir)
             memory, payload = inventory.memory, inventory.payload
+            shared_overwrites(target_layout, target, payload)
             has_global = any(record["path"].startswith("global/") for record in data["files"])
         else:
             source_summary = profile_summary(source_layout, source)
@@ -381,6 +386,7 @@ class AccountTransfers:
             include_global=params["include_global"], work=work, stage=stage,
             progress=lambda done, total: emit("prepare", "准备转录、附件与记忆", "running", f"{done} / {total}"),
         )
+        shared_overwrites(layout, target, inventory.payload)
         signature = plan_signature(context_signature(layout, target), inventory.memory, inventory.payload)
         if signature != reviewed["targetFingerprint"]:
             raise SyncError("目标转录、附件或记忆自比较后已改变，请刷新差异再同步。")
@@ -398,6 +404,7 @@ class AccountTransfers:
             if not health["ok"] or context["missingTranscripts"] or context.get("invalidTranscripts"):
                 raise SyncError("目标会话与关联转录未通过检查，请核对项目路径和工作区。")
 
+        check_transcript_paths(layout, data, paths)
         if colliding_targets(layout, paths):
             raise SyncError("准备迁移期间出现项目路径冲突，请刷新并重新检查路径。")
         backup = None

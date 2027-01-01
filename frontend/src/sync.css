@@ -207,3 +207,8 @@
   .callout > span { min-width: calc(100% - 36px); }
   .callout .secondary-button { margin-left: 26px; }
 }
+.shared-impact { background: var(--warning-soft); padding: 12px; border-radius: 10px; margin-block: 12px; }
+.shared-impact strong { color: var(--warning); display: block; font-weight: 550; }
+.shared-impact ul { padding-left: 20px; margin: 6px 0; overflow-wrap: anywhere; }
+.shared-impact .option-check { align-items: flex-start; }
+.shared-impact .option-check input { margin-top: 3px; }
