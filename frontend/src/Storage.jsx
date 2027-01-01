@@ -1,7 +1,7 @@
 import { Archive, ChevronRight, Download, FileLock2, HardDrive, LoaderCircle, PackageOpen, Trash2, Upload } from "lucide-react";
 import { useEffect, useState } from "react";
 import { apiRequest } from "./api.js";
-import { accountName, formatBytes, formatDate } from "./format.js";
+import { accountName, formatBytes, formatDate, shortId } from "./format.js";
 import { Dialog, IconButton } from "./ui";
 
 const types = {
@@ -11,11 +11,12 @@ const types = {
 };
 
 function copyName(item, accounts) {
+  if (item.source) return accountName(item.source, accounts);
   if (!item.accountKey) return types[item.kind][0];
   return accountName({ accountKey: item.accountKey, email: item.email }, accounts);
 }
 
-export default function Storage({ revision, accounts, busy, onRemove, onUse }) {
+export default function Storage({ revision, accounts, busy, onRemove, onUse, onOpen, events = [] }) {
   const [state, setState] = useState(null);
   const [error, setError] = useState("");
   const [filter, setFilter] = useState("all");
@@ -31,6 +32,8 @@ export default function Storage({ revision, accounts, busy, onRemove, onUse }) {
   if (error) return <p className="error-banner" role="alert">{error}</p>;
   if (!state) return <div className="loading-block" role="status"><LoaderCircle className="spin" size={18} />正在统计本机副本</div>;
   const rows = state.items.filter((item) => filter === "all" || item.kind === filter);
+  const exports = new Map(events.filter((event) => event.operation === "export" && event.downloadUrl)
+    .map((event) => [event.downloadUrl, event]));
   return <section className="storage-view">
     <div className="storage-metrics">
       <div className="disk-icon"><HardDrive size={23} /></div>
@@ -49,20 +52,27 @@ export default function Storage({ revision, accounts, busy, onRemove, onUse }) {
         <strong>{state.items.length ? "此分类下没有副本" : "本机暂无迁移包副本"}</strong>
         {!state.items.length && <p>导出或打开迁移包后，可在这里检查文件大小、再次下载或移除本机副本。</p>}
       </div>}
-      {rows.map((item) => {
+      {rows.map((copy) => {
+        const token = copy.id.split(":")[1];
+        const event = copy.kind === "export" && exports.get(`/api/packages/${token}.crsync`);
+        const item = event ? { ...copy, source: event.source, sessionCount: event.targetCountAfter } : copy;
         const [label, Icon, description] = types[item.kind];
         const name = copyName(item, accounts);
-        const token = item.id.split(":")[1];
         return <div key={item.id} className="storage-row">
           <span className={`file-symbol file-${item.kind}`}><Icon size={18} /></span>
           <div className="storage-main"><strong>{name}</strong>
-            <span>{item.kind === "import" ? label + " · " + item.sessionCount + " 个会话" : description}</span>
+            <span>{item.kind === "import" || event ? label +
+              (item.source?.profileId ? " · " + shortId(item.source.profileId) : "") +
+              (item.sessionCount != null ? " · " + item.sessionCount + " 个会话" : "") : description}</span>
             <small>{formatDate(item.modifiedAt)} · {token.slice(0, 8)}</small>
           </div>
           <span className="file-size">{formatBytes(item.size)}</span>
           <div className="storage-actions">
             {item.kind === "export" && /^[a-f0-9]{32}$/.test(token) &&
               <a className="secondary-button" href={`/api/packages/${token}.crsync`} download><Download size={14} />下载</a>}
+            {item.kind === "upload" && <button className="secondary-button" type="button" disabled={busy}
+              onClick={() => onOpen({ uploadId: token, file: { name: token.slice(0, 8) + ".crsync", size: item.size } })}>
+              继续打开<ChevronRight size={14} /></button>}
             {item.kind === "import" && <button className="secondary-button" type="button" disabled={busy}
               onClick={() => onUse(item.accountKey)}>设为来源<ChevronRight size={14} /></button>}
             <IconButton label={`移除${name}的本机副本 ${token.slice(0,8)}`} disabled={busy} onClick={() => onRemove(item)}>

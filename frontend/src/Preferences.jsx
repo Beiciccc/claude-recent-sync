@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   Activity, AlertCircle, ArchiveRestore, Check, Clock3, Copy, Download, Eye, EyeOff, Laptop,
   LoaderCircle, Lock, Mail, Monitor, Moon, Sun, Upload, X,
@@ -151,7 +151,7 @@ export function RestoreDialog({ backup, targetName, onCancel, onConfirm, pending
   );
 }
 
-export function PackageDialog({ mode, file, source, pending, onClose, onSubmit, progress, cancelUpload }) {
+export function PackageDialog({ mode, file, uploadId, source, pending, onClose, onSubmit, progress, cancelUpload }) {
   const exporting = mode === "export";
   const [password, setPassword] = useState(() => exporting
     ? Array.from(crypto.getRandomValues(new Uint8Array(16)), (n) => n.toString(16).padStart(2, "0")).join("") : "");
@@ -161,8 +161,21 @@ export function PackageDialog({ mode, file, source, pending, onClose, onSubmit, 
   const [saved, setSaved] = useState(false);
   const [error, setError] = useState("");
   const input = useRef(null);
+  const [capacity, setCapacity] = useState(null);
+  useEffect(() => {
+    if (exporting || uploadId) return;
+    const request = new AbortController();
+    apiRequest("/api/packages/capacity", { signal: request.signal })
+      .then(setCapacity).catch(() => {}); // The server checks capacity again on upload.
+    return () => request.abort();
+  }, [exporting, uploadId]);
+  const capacityError = !exporting && !uploadId && (
+    !file.size ? "文件为空，请重新选择。" :
+    file.size > 32 * 1024 ** 3 ? "迁移包超过 32 GiB，请重新选择。" :
+    capacity && file.size > capacity.maxUploadBytes ?
+      `上传和解密至少需要 ${formatBytes(file.size * 3 + 64 * 1024 ** 2)} 临时空间，当前可用 ${formatBytes(capacity.availableBytes)}。` : "");
   const valid = Array.from(password).length >= 12 && Array.from(password).length <= 1024;
-  const canSubmit = !pending && valid && (!exporting || saved);
+  const canSubmit = !pending && !capacityError && valid && (!exporting || saved);
   async function submit(event) {
     event.preventDefault();
     if (!canSubmit) return;
@@ -205,6 +218,8 @@ export function PackageDialog({ mode, file, source, pending, onClose, onSubmit, 
       {exporting && <label className="option-check save-key"><input type="checkbox" checked={saved} disabled={pending}
         onChange={(event) => setSaved(event.target.checked)} />我已保存迁移口令</label>}
       {error && <p className="form-error" role="alert">{error}</p>}
+      {capacityError && <p className="form-error" role="alert">{capacityError}</p>}
+      {uploadId && !pending && <p className="dialog-note">将使用已上传的本机副本，无需再次传入文件。</p>}
       {progress != null && <div className="upload-meter">
         <progress value={progress} max="1" aria-label="传入本机服务进度" />
         <span>{Math.round(progress * 100)}%</span>

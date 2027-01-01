@@ -74,6 +74,7 @@ export default function App() {
   const [toast, setToast] = useState(null);
   const [pending, setPending] = useState(false);
   const [dialog, setDialog] = useState(null);
+  const [retryFile, setRetryFile] = useState(null);
   const [progress, setProgress] = useState(null);
   const [revision, setRevision] = useState(0);
   const [theme, setTheme] = useState(() => normalizeTheme(readStored(THEME_KEY, "system")));
@@ -264,6 +265,9 @@ export default function App() {
     try {
       const response = await apiRequest(path, { method: "POST", token: state.csrfToken, body });
       if (response.jobId) {
+        // Keep only the local upload handle for retries. Never retain a passphrase or File.
+        setRetryFile(operation === "import" ? { jobId: response.jobId, uploadId: body.uploadId,
+          file: { name: dialog.file.name, size: dialog.file.size } } : null);
         setDialog(null);
         task.follow({ id: response.jobId, operation, status: "queued", steps: [] });
       } else if (response.settings) {
@@ -285,6 +289,10 @@ export default function App() {
   function showImport() {
     setDrawerOpen(false);
     fileInput.current?.click();
+  }
+  function openUpload({ uploadId, file }) {
+    if (task.job && !task.active) task.hide();
+    setDialog({ type: "package", mode: "import", file, uploadId });
   }
   function showExport() {
     setDrawerOpen(false);
@@ -455,11 +463,13 @@ export default function App() {
         {view === "settings" && <SettingsView settings={state.settings} onUpdate={updateSettings}
           saving={busy || refreshing} theme={theme} onThemeChange={chooseTheme} />}
         {view === "storage" && <Storage revision={revision} accounts={state.accounts} busy={busy || refreshing}
-          onRemove={(item) => setDialog({ type: "remove", item })} onUse={usePackage} />}
+          onRemove={(item) => setDialog({ type: "remove", item })} onUse={usePackage}
+          onOpen={openUpload} events={historyData?.events} />}
         <p className="workspace-footnote"><ShieldCheck size={13} />仅处理本机数据，与 Anthropic 无官方关联。</p>
       </main>
     </div>
-    {showProgress && <TaskDialog task={task} />}
+    {showProgress && <TaskDialog task={task}
+      retryImport={retryFile?.jobId === task.job.id ? () => openUpload(retryFile) : null} />}
     {dialog?.type === "review" && <SyncReview snapshot={dialog.snapshot} onClose={closeDialog} onConfirm={startSync} pending={pending} />}
     {dialog?.type === "health" && <HealthDialog account={dialog.account} pending={pending} onClose={closeDialog} onCheck={() =>
       submit("/api/check", { accountKey: dialog.account.accountKey, profileId: dialog.account.profileId }, "check")} />}

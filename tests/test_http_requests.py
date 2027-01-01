@@ -156,6 +156,9 @@ class RequestTests(unittest.TestCase):
         self.assert_error(413, path, b"", headers={**self.upload_headers, "Content-Length": str(server.MAX_BYTES + 1)})
         with patch.object(server.shutil, "disk_usage", return_value=SimpleNamespace(free=0)):
             self.assert_error(507, path, b"file", headers=self.upload_headers)
+        with patch.object(server.shutil, "disk_usage", return_value=SimpleNamespace(free=64 * 1024 ** 2 + 6)):
+            self.assert_error(507, path, b"file", headers=self.upload_headers)
+            self.assertFalse(self.uploads.exists())
         with patch.object(server.os, "link", side_effect=OSError(errno.ENOSPC, "no space")):
             self.assert_error(507, path, b"file", headers=self.upload_headers)
         self.assertFalse(list(self.uploads.iterdir()))
@@ -179,6 +182,7 @@ class RequestTests(unittest.TestCase):
         self.assertEqual((status, headers["Content-Length"], body), (200, "7", b""))
         self.assertEqual(headers["Cache-Control"], "no-store")
         self.assertIn("attachment", headers["Content-Disposition"])
+        self.assertRegex(headers["Content-Disposition"], r"Claude-Recent-Sync-\d{8}-\d{4}-[a-f0-9]{8}\.crsync")
         self.assertEqual(self.request(url)[2], b"package")
 
     def test_interrupted_download_cannot_append_a_json_error_to_the_file(self):

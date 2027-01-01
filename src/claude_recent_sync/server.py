@@ -17,6 +17,7 @@ import threading
 import urllib.parse
 import uuid
 import webbrowser
+from datetime import datetime
 from http import HTTPStatus
 from http.client import HTTPConnection, HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -530,6 +531,12 @@ class AppContext:
 
         return self.jobs.start_task("cleanup", run)
 
+    def upload_capacity(self):
+        free = shutil.disk_usage(self.state_dir).free
+        # Upload, encrypted working copy, and clear tar archive can coexist.
+        available = max(0, free - 64 * 1024 ** 2)
+        return {"availableBytes": free, "maxUploadBytes": min(MAX_BYTES, available // 3)}
+
     def export_account(self, body):
         key = str(body.get("source") or "")
         layout, ref = self.transfers.catalog.resolve(key, body.get("sourceProfile"))
@@ -692,6 +699,9 @@ class AppRequestHandler(BaseHTTPRequestHandler):
             except RecursionError as exc:
                 raise SyncError("项目路径映射无效。") from exc
             return
+        if path == "/api/packages/capacity":
+            self.send_json(self.context.upload_capacity())
+            return
         if path == "/api/storage":
             inventory = package_inventory(self.context.state_dir)
             inventory["availableBytes"] = shutil.disk_usage(self.context.state_dir).free
@@ -732,7 +742,9 @@ class AppRequestHandler(BaseHTTPRequestHandler):
         with stream:
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", "application/octet-stream")
-            self.send_header("Content-Disposition", f'attachment; filename="account-{name}"')
+            stamp = datetime.fromtimestamp(os.fstat(stream.fileno()).st_mtime).strftime("%Y%m%d-%H%M")
+            filename = f"Claude-Recent-Sync-{stamp}-{name[:8]}.crsync"
+            self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
             self.send_header("Content-Length", str(os.fstat(stream.fileno()).st_size))
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
@@ -861,8 +873,13 @@ class AppRequestHandler(BaseHTTPRequestHandler):
 
     def upload_package(self) -> None:
         length = self.content_length(MAX_BYTES)
-        if length > shutil.disk_usage(self.context.state_dir).free:
-            raise RequestError(HTTPStatus.INSUFFICIENT_STORAGE, "磁盘空间不足，无法上传迁移包。")
+        capacity = self.context.upload_capacity()
+        if length > capacity["maxUploadBytes"]:
+            mib = 1024 ** 2
+            needed = 64 + (length * 3 + mib - 1) // mib
+            free = capacity["availableBytes"] // mib
+            raise RequestError(HTTPStatus.INSUFFICIENT_STORAGE,
+                               f"上传和解密至少需要 {needed} MiB 临时空间，当前可用 {free} MiB。")
         root = self.context.state_dir / "uploads"
         if root.is_symlink():
             raise SyncError("请检查迁移包上传目录。")

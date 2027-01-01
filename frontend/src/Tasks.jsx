@@ -89,12 +89,12 @@ function Results({ job }) {
       {values.map(([value, label]) => <div key={label}><strong>{value}</strong><span>{label}</span></div>)}
     </div>}
     <HealthIssues health={result.targetHealth} />
-    {operation === "import" && <p className="task-message">已切换为迁移包来源。尚未写入目标工作区，请继续核对差异。</p>}
+    {operation === "import" && <p className="task-message">已在本机解密，尚未写入目标工作区。请继续核对项目路径和差异。</p>}
     {result.backup && <p className="task-message">可在「运行记录 → 本机备份」中查看操作前的备份。</p>}
   </>;
 }
 
-export function TaskDialog({ task }) {
+export function TaskDialog({ task, retryImport }) {
   const { job, active, connectionError, retry, hide } = task;
   const dialog = useRef(null);
   useDialogFocus(dialog, hide);
@@ -137,6 +137,8 @@ export function TaskDialog({ task }) {
       {job.status === "unknown" && <p className="task-message">请先查看运行记录和当前差异，再决定是否重新提交。</p>}
       <Results job={job} />
       <div className="dialog-actions">
+        {retryImport && job.operation === "import" && job.status === "failed" &&
+          <button type="button" className="primary-button" onClick={retryImport}>重新输入口令</button>}
         {job.result?.downloadUrl && <a className="primary-button" href={job.result.downloadUrl} download>
           <Download size={16} />下载加密迁移包</a>}
         <button type="button" className="secondary-button" onClick={hide}>{active ? "在后台继续" : "完成"}</button>
