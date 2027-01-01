@@ -12,6 +12,7 @@ import stat
 import sys
 import tempfile
 import time
+import unicodedata
 from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 from functools import lru_cache
@@ -797,6 +798,8 @@ def plan_to_dict(plan: MirrorPlan) -> dict[str, Any]:
         },
         "sourceCount": plan.source_count,
         "targetCountBefore": plan.target_count,
+        "expectedTargetCount": plan.target_count + len(plan.added) - len(plan.deleted),
+        "selectedIndexes": list(plan.source.selected_indexes) if plan.source.selected_indexes is not None else None,
         "added": [dataclasses.asdict(item) for item in plan.added],
         "updated": [dataclasses.asdict(item) for item in plan.updated],
         "deleted": [dataclasses.asdict(item) for item in plan.deleted],
@@ -980,8 +983,12 @@ def print_plan(result: dict[str, Any]) -> None:
             deleted=len(result["deleted"]),
         )
     )
+    if result.get("selectedIndexes") is not None:
+        print("scope=selected mode=merge")
     if result.get("dryRun"):
         print("dry_run=true")
+        if "expectedTargetCount" in result:
+            print(f"expected_target_count={result['expectedTargetCount']}")
     if "targetCountAfter" in result:
         print(f"target_count_after={result['targetCountAfter']}")
     if "backup" in result:
@@ -1031,11 +1038,46 @@ def command_list(args: argparse.Namespace) -> int:
     return 0
 
 
+def command_sessions(args: argparse.Namespace) -> int:
+    from .workflow import source_sessions
+
+    layout = ClaudeLayout(args.claude_dir, args.projects_dir)
+    ref = layout.resolve_profile(args.account, args.profile)
+    rows = source_sessions(layout, ref)
+
+    def fold(value: str) -> str:
+        return unicodedata.normalize("NFKC", value).casefold()
+
+    words = fold(args.search).split()
+    if words:
+        def matches(row: dict) -> bool:
+            text = fold(" ".join(row[key] or "" for key in ("indexName", "title", "cwd")))
+            return all(word in text for word in words)
+        rows = [row for row in rows if matches(row)]
+    if args.issues:
+        rows = [row for row in rows if row["invalid"]]
+    if args.json:
+        print_json({"accountId": ref.account_id, "profileId": ref.profile_id, "sessions": rows})
+        return 0
+
+    print(f"profile={ref.label} sessions={len(rows)}")
+    for row in rows:
+        # Escape terminal control characters in user-authored titles and file names.
+        name = json.dumps(row["indexName"], ensure_ascii=False)
+        title = json.dumps(row["title"], ensure_ascii=False)
+        print(f"{name}  {row['issue'] or 'ok'}  {row['lastActivityAtIso'] or '-'}  {title}")
+    return 0
+
+
+def _cli_source(layout: ClaudeLayout, args: argparse.Namespace) -> ProfileRef:
+    return layout.resolve_profile(args.source, args.source_profile).select_indexes(args.session)
+
+
 def command_diff(args: argparse.Namespace) -> int:
     layout = ClaudeLayout(args.claude_dir, args.projects_dir)
-    source = layout.resolve_profile(args.source, args.source_profile)
+    source = _cli_source(layout, args)
     target = layout.resolve_profile(args.target, args.target_profile)
-    plan = compute_plan(source, target, delete=not args.no_delete)
+    plan = compute_plan(source, target, delete=not args.no_delete and source.selected_indexes is None)
     data = plan_to_dict(plan)
     if args.json:
         print_json(data)
@@ -1052,16 +1094,20 @@ def command_diff(args: argparse.Namespace) -> int:
 
 def command_mirror(args: argparse.Namespace) -> int:
     layout = ClaudeLayout(args.claude_dir, args.projects_dir)
-    source = layout.resolve_profile(args.source, args.source_profile)
+    source = _cli_source(layout, args)
     target = layout.resolve_profile(args.target, args.target_profile)
+    selected = source.index_hashes() if source.selected_indexes is not None else None
+    if selected and not args.dry_run and not doctor_profile(layout, source)["ok"]:
+        raise SyncError("选中的会话包含无效索引或异常转录。请先运行 doctor 检查。")
     result = mirror_sessions(
         layout,
         source,
         target,
         dry_run=args.dry_run,
-        delete=not args.no_delete,
+        delete=not args.no_delete and source.selected_indexes is None,
         allow_empty_source=args.allow_empty_source,
         backup_root=args.backup_root,
+        expected_source=selected,
     )
     if args.json:
         print_json(result)
@@ -1072,8 +1118,8 @@ def command_mirror(args: argparse.Namespace) -> int:
 
 def command_doctor(args: argparse.Namespace) -> int:
     layout = ClaudeLayout(args.claude_dir, args.projects_dir)
-    profile = layout.resolve_profile(args.account, args.profile)
-    result = doctor_profile(layout, profile, deep=True)
+    profile = layout.resolve_profile(args.account, args.profile).select_indexes(args.session)
+    result = doctor_profile(layout, profile, deep=not args.quick)
     if args.json:
         print_json(result)
     else:
@@ -1083,6 +1129,7 @@ def command_doctor(args: argparse.Namespace) -> int:
         print(f"invalid_indexes={len(result['invalidIndexes'])}")
         print(f"missing_transcripts={len(result['missingTranscripts'])}")
         print(f"invalid_transcripts={len(result['invalidTranscripts'])}")
+        print(f"sampled_transcripts={result['sampledTranscripts']}")
         print(f"ok={str(result['ok']).lower()}")
         if result["invalidIndexes"]:
             print("\ninvalid:")
@@ -1101,6 +1148,8 @@ def command_doctor(args: argparse.Namespace) -> int:
 
 
 def command_watch(args: argparse.Namespace) -> int:
+    if not math.isfinite(args.interval) or args.interval <= 0:
+        raise SyncError("Polling interval must be a positive, finite number of seconds.")
     layout = ClaudeLayout(args.claude_dir, args.projects_dir)
     source = layout.resolve_profile(args.source, args.source_profile)
     target = layout.resolve_profile(args.target, args.target_profile)
@@ -1123,7 +1172,7 @@ def command_watch(args: argparse.Namespace) -> int:
                 f"added={len(result['added'])} updated={len(result['updated'])} deleted={len(result['deleted'])} "
                 f"count={result.get('targetCountAfter', result['targetCountBefore'])}"
             )
-            last_signature = directory_signature(source.session_dir)
+            last_signature = signature
         time.sleep(args.interval)
 
 
@@ -1143,10 +1192,8 @@ def command_ui(args: argparse.Namespace) -> int:
 def directory_signature(directory: Path) -> str:
     h = hashlib.sha256()
     for path in local_json_files(directory):
-        stat = path.stat()
-        h.update(path.name.encode("utf-8"))
-        h.update(str(stat.st_mtime_ns).encode("ascii"))
-        h.update(str(stat.st_size).encode("ascii"))
+        h.update(path.name.encode("utf-8", "surrogateescape"))
+        h.update(str(file_stamp(path.lstat())).encode("ascii"))
     return h.hexdigest()
 
 
@@ -1186,6 +1233,15 @@ def build_parser() -> argparse.ArgumentParser:
     list_parser.add_argument("--json", action="store_true")
     list_parser.set_defaults(func=command_list)
 
+    sessions_parser = subparsers.add_parser("sessions", help="List session index names, titles, dates and quick-check results.")
+    add_common_path_args(sessions_parser)
+    sessions_parser.add_argument("account", nargs="?", default="current", help="Account id or alias to inspect.")
+    sessions_parser.add_argument("--profile", help="Profile/org id or unique prefix.")
+    sessions_parser.add_argument("--search", default="", help="Match all words across titles, project paths or index names.")
+    sessions_parser.add_argument("--issues", action="store_true", help="Show only invalid or unlinked sessions.")
+    sessions_parser.add_argument("--json", action="store_true")
+    sessions_parser.set_defaults(func=command_sessions)
+
     diff_parser = subparsers.add_parser("diff", help="Show session-index differences between two accounts.")
     add_common_path_args(diff_parser)
     add_source_target_args(diff_parser)
@@ -1207,6 +1263,10 @@ def build_parser() -> argparse.ArgumentParser:
     doctor_parser.add_argument("account", nargs="?", default="current", help="Account id or alias to inspect.")
     doctor_parser.add_argument("--profile", help="Profile/org id or unique prefix.")
     doctor_parser.add_argument("--json", action="store_true")
+    doctor_parser.add_argument("--quick", action="store_true", help="Check first and last records of large transcripts.")
+    for command in (diff_parser, mirror_parser, doctor_parser):
+        command.add_argument("--session", metavar="INDEX", action="append",
+                             help="Exact local_*.json name from sessions. Repeat to select more. Transfers never delete unselected indexes.")
     doctor_parser.set_defaults(func=command_doctor)
 
     watch_parser = subparsers.add_parser("watch", help="Poll source and mirror changes into target.")
@@ -1236,6 +1296,6 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         print("Interrupted.", file=sys.stderr)
         return 130
-    except SyncError as exc:
+    except (SyncError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
